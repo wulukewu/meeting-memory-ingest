@@ -1,5 +1,7 @@
 import type { StoredTranscriptChunk, TranscriptResult } from "./types";
 
+export const DEFAULT_TRANSCRIPTION_CHUNK_SECONDS = 28 * 60;
+
 export function chunkCount(durationSeconds: number | undefined, chunkSeconds: number): number {
   const duration = Math.max(1, Math.ceil(durationSeconds || chunkSeconds));
   return Math.max(1, Math.ceil(duration / chunkSeconds));

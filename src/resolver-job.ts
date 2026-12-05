@@ -1,3 +1,4 @@
+import { DEFAULT_TRANSCRIPTION_CHUNK_SECONDS } from "./chunks";
 import type { Env, ManifestEntry } from "./types";
 import { ensureStateSchema, getManifestEntry, setResolverRunMetadata } from "./state";
 import { parsePositiveInt } from "./util";
@@ -153,7 +154,7 @@ export async function getResolverJob(
     videoId: stored.videoId,
     transcriptionModel: entry.transcriptionModel || env.GROQ_TRANSCRIPTION_MODEL || "whisper-large-v3",
     startChunkIndex: entry.nextChunkIndex || 0,
-    chunkSeconds: entry.chunkSeconds || parsePositiveInt(env.TRANSCRIPTION_CHUNK_SECONDS, 2700),
+    chunkSeconds: entry.chunkSeconds || parsePositiveInt(env.TRANSCRIPTION_CHUNK_SECONDS, DEFAULT_TRANSCRIPTION_CHUNK_SECONDS),
     expiresAt: stored.expiresAt,
   };
 }
