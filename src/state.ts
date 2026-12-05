@@ -1,5 +1,5 @@
 import type { ClaimResult, Env, Manifest, ManifestEntry, VideoRecord } from "./types";
-import { chunkCount, nextPendingChunk, normalizedCompletedChunks } from "./chunks";
+import { DEFAULT_TRANSCRIPTION_CHUNK_SECONDS, chunkCount, nextPendingChunk, normalizedCompletedChunks } from "./chunks";
 import { errorMessage, parsePositiveInt, truncate } from "./util";
 
 export const YOUTUBE_BOT_BLOCK_MARKER = "[youtube_bot_blocked]";
@@ -381,7 +381,7 @@ export async function claimVideo(env: Env, video: VideoRecord): Promise<ClaimRes
   }
 
   const existing = manifest.videos[video.id];
-  const chunkSeconds = parsePositiveInt(env.TRANSCRIPTION_CHUNK_SECONDS, 2700);
+  const chunkSeconds = parsePositiveInt(env.TRANSCRIPTION_CHUNK_SECONDS, DEFAULT_TRANSCRIPTION_CHUNK_SECONDS);
   const durationSeconds = Math.max(1, Math.ceil(video.durationSeconds || existing?.durationSeconds || chunkSeconds));
   const totalChunks = chunkCount(durationSeconds, chunkSeconds);
   const completedChunks = normalizedCompletedChunks(totalChunks, existing?.completedChunks);
@@ -426,6 +426,11 @@ export async function claimVideo(env: Env, video: VideoRecord): Promise<ClaimRes
   }
   if (existing.status === "failed" && existing.failedAt && now - Date.parse(existing.failedAt) < retryMs) {
     return { claimed: false, reason: "failure retry cooldown is still active" };
+  }
+
+  // Cached indexes and offsets belong to the old audio boundaries.
+  if (existing.completedChunks?.length && existing.chunkSeconds !== chunkSeconds) {
+    return { claimed: false, reason: "saved transcript chunks use a different segment length; reset inactive runtime before retrying" };
   }
 
   const result = await env.QUEUE_DB.prepare(

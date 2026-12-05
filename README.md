@@ -161,7 +161,7 @@ YouTube client 1: visionos
 fallback: default,web_embedded
 format: 140 / bestaudio m4a / bestaudio
 native HTTP chunk: 8 MB
-transcript chunk: 2700 seconds (45 min)
+transcript chunk: 1680 seconds (28 min)
 preprocessing: 16 kHz mono Opus 24 kbps
 ```
 
@@ -174,6 +174,10 @@ The resolver captures `cf-error-type`, `cf-ray`, and `server` response headers o
 ## Rate limits and recovery
 
 If Groq Whisper transcription returns `429`, Worker records the API retry window in D1 and returns HTTP 202. Cron does not re-claim the video before that time.
+
+Groq's December 14, 2026 Free plan change limits Whisper to 30 minutes of audio per hour and two hours per day per organization. The 28-minute default leaves two minutes of hourly headroom when that window is otherwise unused; it does not increase the cumulative quota. Verify the actual production organization's limits and the Worker's effective chunk setting before deployment.
+
+**Changing the chunk length:** Let active resolver/finalization jobs finish and drain any partially transcribed 45-minute jobs before cutover if possible. Jobs with stored chunks and a different chunk length are skipped without altering saved progress; new jobs or jobs with no stored chunks use the new length. If an inactive `failed` or `waiting` job cannot finish on the old setting, use the authenticated `POST /admin/reset-runtime/<videoId>` only after deciding to discard that job's saved progress, then queue it again from chunk zero. Do not reset active or completed jobs. A normal retry does not change the old chunk boundaries.
 
 The summary phase runs inside Workflows as separate durable steps using Workers AI. Each completed partial summary is checkpointed in D1; retries do not require re-downloading YouTube audio or re-running Whisper.
 

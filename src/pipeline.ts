@@ -6,7 +6,7 @@ import type {
   TriggerKind,
   VideoRecord,
 } from "./types";
-import { normalizedCompletedChunks } from "./chunks";
+import { DEFAULT_TRANSCRIPTION_CHUNK_SECONDS, normalizedCompletedChunks } from "./chunks";
 import { GroqRateLimitError, transcribeAudioUpload } from "./groq";
 import {
   claimVideo,
@@ -232,7 +232,7 @@ export async function handleResolverTranscription(
 
   const { video, entry } = await claimedVideo(env, videoId);
   const totalChunks = entry.totalChunks || 1;
-  const chunkSeconds = entry.chunkSeconds || parsePositiveInt(env.TRANSCRIPTION_CHUNK_SECONDS, 2700);
+  const chunkSeconds = entry.chunkSeconds || parsePositiveInt(env.TRANSCRIPTION_CHUNK_SECONDS, DEFAULT_TRANSCRIPTION_CHUNK_SECONDS);
   if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= totalChunks) {
     throw new Error(`invalid chunk index ${chunkIndex}/${totalChunks}`);
   }
