@@ -10,7 +10,7 @@
 4. Worker cron 每 30 分鐘掃描一次；Dashboard 也可按「立即掃描」。
 5. 長片會自動切成 45 分鐘 chunks；Groq quota 用完時會保存進度並在 retry window 後續跑。
 6. 所有 chunks 完成後由 Cloudflare Workflow 分段摘要、合併、發布。
-7. 最終只在 `ai-memory/reference/meeting-transcripts/...` 寫入一份 Markdown。
+7. 最終只在 `ai-memory/sources/meetings/...` 寫入一份 Markdown。
 8. 完成後可把影片切回 `Private` 並移出 playlist。
 
 ## Storage boundary
