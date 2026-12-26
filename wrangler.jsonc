@@ -44,7 +44,7 @@
     "AI_MEMORY_OWNER": "wulukewu",
     "AI_MEMORY_REPO": "ai-memory",
     "AI_MEMORY_BRANCH": "main",
-    "TRANSCRIPT_ROOT": "reference/meeting-transcripts",
+    "TRANSCRIPT_ROOT": "sources/meetings",
     "GROQ_TRANSCRIPTION_MODEL": "whisper-large-v3",
     "SUMMARY_MODEL": "@cf/zai-org/glm-4.7-flash",
     "SUMMARY_ENABLED": "true",
