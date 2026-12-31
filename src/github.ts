@@ -1,4 +1,5 @@
 import type { Env } from "./types";
+import { getManifestEntry, PUBLICATION_CONFLICT } from "./state";
 import { base64ToUtf8, truncate, utf8ToBase64 } from "./util";
 
 const API_ROOT = "https://api.github.com";
@@ -62,12 +63,11 @@ export async function getTextFile(env: Env, path: string): Promise<{ text: strin
   return { text: await readBlobBySha(env, payload.sha), sha: payload.sha };
 }
 
-export async function putTextFile(
+async function createTextFile(
   env: Env,
   path: string,
   text: string,
   message: string,
-  sha?: string,
 ): Promise<string> {
   const response = await githubFetch(env, repoPath(env, path), {
     method: "PUT",
@@ -78,7 +78,6 @@ export async function putTextFile(
       branch: env.AI_MEMORY_BRANCH,
       author: AI_MEMORY_AUTOMATION_IDENTITY,
       committer: AI_MEMORY_AUTOMATION_IDENTITY,
-      ...(sha ? { sha } : {}),
     }),
   });
   if (!response.ok) throw new Error(`GitHub write ${path} failed (${response.status}): ${truncate(await response.text(), 600)}`);
@@ -86,13 +85,27 @@ export async function putTextFile(
   return payload.content?.sha || "";
 }
 
-export async function upsertTextFile(env: Env, path: string, text: string, message: string): Promise<void> {
+export async function publishFinalMarkdown(
+  env: Env, proposedPath: string, markdown: string, videoId: string, workflowId: string,
+): Promise<string> {
+  // 重試產生的摘要標題可能不同。第一次發布前先固定位置，避免一部影片有兩份成品。
+  const reservation = await env.QUEUE_DB.prepare(
+    `UPDATE videos SET path=COALESCE(path, ?)
+     WHERE video_id=? AND status='finalizing' AND finalization_id=? RETURNING path`,
+  ).bind(proposedPath, videoId, workflowId).first<{ path: string }>();
+  if (!reservation?.path) throw new Error("publication superseded");
+  const { path } = reservation;
   const current = await getTextFile(env, path);
-  if (current?.text === text) return;
-  await putTextFile(env, path, text, message, current?.sha);
+  const owner = await getManifestEntry(env, videoId);
+  if (owner?.status !== "finalizing" || owner.finalizationId !== workflowId || owner.path !== path) {
+    throw new Error("publication superseded");
+  }
+  if (current) {
+    if (current.text !== markdown) throw new Error(`${PUBLICATION_CONFLICT} existing meeting differs; review before publishing`);
+    return path;
+  }
+  // 不提供 sha：即使別的工作在讀取後先建立檔案，GitHub 也不會覆寫。
+  const sha = await createTextFile(env, path, markdown, `feat(meetings): ingest ${videoId}`);
+  if (!sha) throw new Error("GitHub did not confirm the published file");
+  return path;
 }
-
-export async function publishFinalMarkdown(env: Env, path: string, markdown: string, videoId: string): Promise<void> {
-  await upsertTextFile(env, path, markdown, `feat(meetings): ingest ${videoId}`);
-}
-

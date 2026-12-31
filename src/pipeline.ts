@@ -8,52 +8,53 @@ import type {
 } from "./types";
 import { DEFAULT_TRANSCRIPTION_CHUNK_SECONDS, normalizedCompletedChunks } from "./chunks";
 import { GroqRateLimitError, transcribeAudioUpload } from "./groq";
+import { dashboardPlaylist, syncPlaylistWindow } from "./playlist";
 import {
+  claimBlockReason,
   claimVideo,
+  changedDuration,
   deferVideo,
+  expireProcessingClaims,
   failVideo,
   failVideoById,
   getManifestEntry,
   getPlaylistQueueOrder,
-  groqTranscriptionCooldownUntil,
+  queueCooldowns,
   setRuntimeMeta,
   loadManifest,
-  makeRetryableNow,
   markFinalizing,
   orderVideosByQueuePreference,
   recordChunkCompleted,
+  reviewReason,
+  SOURCE_CHANGED,
   YOUTUBE_BOT_BLOCK_MARKER,
 } from "./state";
 import { dispatchYouTubeResolver } from "./resolver-dispatch";
 import { errorMessage, parsePositiveInt } from "./util";
-import { getVideo, getYouTubeAccessToken, listPlaylistVideos } from "./youtube";
-import { getFinalizationProgress, getStoredChunk, putStoredChunk } from "./work-store";
+import { getVideo, getYouTubeAccessToken, recheckPlaylistVideo } from "./youtube";
+import { getStoredChunk, putStoredChunk } from "./work-store";
 
 async function createFinalizationWorkflow(
   env: Env,
   videoId: string,
-  resumeSummaries = false,
+  owner: ManifestEntry,
 ): Promise<string> {
   const workflowId = `finalize-${videoId}-${crypto.randomUUID()}`;
-  await markFinalizing(env, videoId, workflowId);
+  await markFinalizing(env, videoId, workflowId, owner);
+  return startFinalizationWorkflow(env, videoId, workflowId);
+}
+
+export async function startFinalizationWorkflow(env: Env, videoId: string, workflowId: string): Promise<string> {
   try {
     await env.FINALIZE_WORKFLOW.create({
       id: workflowId,
-      params: { videoId, workflowId, resumeSummaries },
+      params: { videoId, workflowId },
     });
     return workflowId;
   } catch (error) {
     await failVideoById(env, videoId, error, workflowId);
     throw error;
   }
-}
-
-async function dispatchFinalization(env: Env, videoId: string): Promise<string> {
-  const existing = await getManifestEntry(env, videoId);
-  if (!existing) throw new Error(`video ${videoId} has no D1 state`);
-  if (existing.status === "completed") return existing.path || "completed";
-  if (existing.status === "finalizing" && existing.finalizationId) return existing.finalizationId;
-  return createFinalizationWorkflow(env, videoId);
 }
 
 export async function recoverFinalization(
@@ -68,36 +69,49 @@ export async function recoverFinalization(
 
   const totalChunks = existing.totalChunks || 1;
   const completed = normalizedCompletedChunks(totalChunks, existing.completedChunks);
-  if (completed.length !== totalChunks) {
+  if (completed.length !== totalChunks || existing.completedChunks?.length !== totalChunks) {
     throw new Error(
       `cannot recover finalization for ${videoId}: only ${completed.length}/${totalChunks} transcript chunks are stored`,
     );
   }
 
+  const current = await getVideo(env, await getYouTubeAccessToken(env), videoId);
+  if (changedDuration(current, existing)) throw new Error(`${SOURCE_CHANGED} recording duration changed before recovery`);
   if (existing.finalizationId) {
-    try {
-      const instance = await env.FINALIZE_WORKFLOW.get(existing.finalizationId);
+    const instance = await env.FINALIZE_WORKFLOW.get(existing.finalizationId);
+    const stopped = new Set(["terminated", "errored", "complete"]);
+    if (!stopped.has((await instance.status()).status)) {
       await instance.terminate();
-    } catch (error) {
-      console.warn("Could not terminate prior finalization instance", videoId, existing.finalizationId, error);
+      if (!stopped.has((await instance.status()).status)) throw new Error("prior workflow termination not confirmed");
     }
   }
 
-  const progress = await getFinalizationProgress(env, videoId);
-  const resumeSummaries =
-    progress.summaryInputs > 0 && progress.summaryInputs === progress.summaryOutputs;
-  const workflowId = await createFinalizationWorkflow(env, videoId, resumeSummaries);
+  const workflowId = await createFinalizationWorkflow(env, videoId, existing);
   return { videoId, status: "finalizing", workflowId };
 }
 
-async function dispatchClaimedVideo(env: Env, video: VideoRecord, entry: ManifestEntry): Promise<void> {
-  const totalChunks = entry.totalChunks || 1;
-  const completed = normalizedCompletedChunks(totalChunks, entry.completedChunks);
-  if (completed.length >= totalChunks || (entry.nextChunkIndex ?? 0) >= totalChunks) {
-    await dispatchFinalization(env, video.id);
+async function claimAndDispatch(env: Env, video: VideoRecord, result: RunResult, retryFailed = false): Promise<void> {
+  const claim = await claimVideo(env, video, retryFailed);
+  if (!claim.entry) {
+    if (claim.groqCooldownUntil) result.groqCooldownUntil = claim.groqCooldownUntil;
+    if (claim.youtubeCooldownUntil) result.youtubeCooldownUntil = claim.youtubeCooldownUntil;
+    result.skipped.push({ videoId: video.id, reason: claim.reason || "not claimable" });
     return;
   }
-  await dispatchYouTubeResolver(env, video.id, entry);
+  const entry = claim.entry;
+  result.claimed += 1;
+  try {
+    const total = entry.totalChunks || 1;
+    if (normalizedCompletedChunks(total, entry.completedChunks).length === total) {
+      await createFinalizationWorkflow(env, video.id, entry);
+    } else {
+      await dispatchYouTubeResolver(env, video.id, entry);
+    }
+    result.dispatched.push(video.id);
+  } catch (error) {
+    await failVideo(env, video, error, entry.startedAt);
+    result.failed.push({ videoId: video.id, error: errorMessage(error) });
+  }
 }
 
 function baseResult(trigger: TriggerKind): RunResult {
@@ -108,99 +122,99 @@ export async function runPlaylist(env: Env, trigger: TriggerKind = "cron"): Prom
   const result = baseResult(trigger);
   const scanStartedAt = new Date().toISOString();
   await setRuntimeMeta(env, "playlist_last_scan", JSON.stringify({ at: scanStartedAt, trigger, outcome: "started" }));
-  const { manifest } = await loadManifest(env);
-  const groqCooldownUntil = groqTranscriptionCooldownUntil(manifest);
-  if (groqCooldownUntil) {
-    console.log(`playlist ingest skipped: Groq transcription cooldown is active until ${groqCooldownUntil}`);
-    await setRuntimeMeta(env, "playlist_last_scan", JSON.stringify({ at: scanStartedAt, trigger, outcome: "cooldown", groqCooldownUntil }));
-    return result;
-  }
-
-  const accessToken = await getYouTubeAccessToken(env);
-  const videos = await listPlaylistVideos(env, accessToken);
-  result.scanned = videos.length;
-
-  const queueOrder = await getPlaylistQueueOrder(env);
-  const eligible = orderVideosByQueuePreference(
-    videos.filter((video) => video.privacyStatus === "unlisted"),
-    queueOrder,
-  );
-  result.eligible = eligible.length;
-  const maxItems = parsePositiveInt(env.MAX_ITEMS_PER_RUN, 1);
-
-  for (const video of eligible) {
-    if (result.claimed >= maxItems) {
-      result.skipped.push({ videoId: video.id, reason: "per-run processing limit reached" });
-      continue;
+  try {
+    const { videos, nextPageToken } = await syncPlaylistWindow(env);
+    result.scanned = videos.length;
+    result.playlistPartial = Boolean(nextPageToken);
+    await expireProcessingClaims(env);
+    const [{ manifest }, queueOrder, library] = await Promise.all([
+      loadManifest(env), getPlaylistQueueOrder(env), dashboardPlaylist(env),
+    ]);
+    const fresh = new Set(videos.map((v) => v.id));
+    const cooldowns = queueCooldowns(manifest);
+    Object.assign(result, cooldowns);
+    const maxItems = parsePositiveInt(env.MAX_ITEMS_PER_RUN, 1);
+    let accessToken: string | undefined;
+    let rechecks = 0;
+    for (const video of orderVideosByQueuePreference(library, queueOrder)) {
+      const existing = manifest.videos[video.id];
+      // Mac 末段已入庫但建立或執行 Workflow 失敗：用最新一頁的資料重試收尾，不重派音訊。
+      if (existing?.mac && existing.status === "failed" && existing.totalChunks
+        && existing.completedChunks?.length === existing.totalChunks) {
+        if (!fresh.has(video.id) || !["private", "unlisted"].includes(video.privacyStatus)
+          || changedDuration(video, existing) || existing.lastError?.includes(SOURCE_CHANGED) || reviewReason(existing.lastError)
+          || Date.parse(existing.failedAt || "") + parsePositiveInt(env.RETRY_FAILED_AFTER_MINUTES, 30) * 60_000 > Date.now()) continue;
+        result.eligible++;
+        if (result.claimed >= maxItems) continue;
+        result.claimed++;
+        try {
+          await createFinalizationWorkflow(env, video.id, existing);
+          result.dispatched.push(video.id);
+        } catch (error) {
+          result.failed.push({ videoId: video.id, error: errorMessage(error) });
+        }
+        continue;
+      }
+      if (video.privacyStatus !== "unlisted" || existing?.status === "completed") continue;
+      const reason = claimBlockReason(env, video, existing, cooldowns);
+      if (reason) {
+        result.skipped.push({ videoId: video.id, reason });
+        continue;
+      }
+      result.eligible += 1;
+      if (result.claimed >= maxItems) {
+        result.skipped.push({ videoId: video.id, reason: "per-run processing limit reached" });
+        continue;
+      }
+      if (fresh.has(video.id)) {
+        await claimAndDispatch(env, video, result);
+        continue;
+      }
+      // 其他頁的置頂影片也能於冷卻結束時排到；派工前必須重驗清單成員與當前權限。
+      if (rechecks >= 3) {
+        result.skipped.push({ videoId: video.id, reason: "playlist recheck budget exhausted" });
+        continue;
+      }
+      rechecks += 1;
+      accessToken ??= await getYouTubeAccessToken(env);
+      const current = await recheckPlaylistVideo(env, accessToken, video.id);
+      if (!current) {
+        result.skipped.push({ videoId: video.id, reason: "no longer in playlist" });
+        continue;
+      }
+      await claimAndDispatch(env, current, result);
     }
-
-    const claim = await claimVideo(env, video);
-    if (!claim.entry) {
-      result.skipped.push({ videoId: video.id, reason: claim.reason || "not claimable" });
-      continue;
-    }
-
-    result.claimed += 1;
-    try {
-      await dispatchClaimedVideo(env, video, claim.entry);
-      result.dispatched.push(video.id);
-    } catch (error) {
-      result.failed.push({ videoId: video.id, error: errorMessage(error) });
-    }
+  } catch (error) {
+    await setRuntimeMeta(env, "playlist_last_scan", JSON.stringify({ at: scanStartedAt, trigger, outcome: "failed", scanned: result.scanned }));
+    throw error;
   }
 
   await setRuntimeMeta(env, "playlist_last_scan", JSON.stringify({
     at: scanStartedAt,
     trigger,
-    outcome: result.failed.length ? "completed_with_errors" : "completed",
+    outcome: result.failed.length ? "completed_with_errors" : result.playlistPartial ? "partial"
+      : result.groqCooldownUntil || result.youtubeCooldownUntil ? "cooldown" : "completed",
+    groqCooldownUntil: result.groqCooldownUntil,
+    youtubeCooldownUntil: result.youtubeCooldownUntil,
+    playlistPartial: result.playlistPartial,
     scanned: result.scanned,
     eligible: result.eligible,
     claimed: result.claimed,
+    dispatched: result.dispatched.length,
+    skipped: result.skipped.length,
+    failed: result.failed.length,
   }));
   return result;
 }
 
-export async function runSingleVideo(env: Env, videoId: string): Promise<RunResult> {
+export async function runSingleVideo(env: Env, videoId: string, retryFailed = false): Promise<RunResult> {
   const result = baseResult("single");
-  const { manifest } = await loadManifest(env);
-  const groqCooldownUntil = groqTranscriptionCooldownUntil(manifest);
-  if (groqCooldownUntil) {
-    result.skipped.push({ videoId, reason: `Groq transcription cooldown is active until ${groqCooldownUntil}` });
-    return result;
-  }
-
   const accessToken = await getYouTubeAccessToken(env);
   const video = await getVideo(env, accessToken, videoId);
   result.scanned = 1;
-
-  if (video.privacyStatus !== "unlisted") {
-    result.skipped.push({ videoId, reason: `video privacy is ${video.privacyStatus}; only unlisted is processed` });
-    return result;
-  }
-
-  result.eligible = 1;
-  const claim = await claimVideo(env, video);
-  if (!claim.entry) {
-    result.skipped.push({ videoId, reason: claim.reason || "not claimable" });
-    return result;
-  }
-
-  result.claimed = 1;
-  try {
-    await dispatchClaimedVideo(env, video, claim.entry);
-    result.dispatched.push(video.id);
-  } catch (error) {
-    result.failed.push({ videoId, error: errorMessage(error) });
-  }
+  await claimAndDispatch(env, video, result, retryFailed);
+  result.eligible = result.claimed;
   return result;
-}
-
-async function claimedVideo(env: Env, videoId: string): Promise<{ video: VideoRecord; entry: ManifestEntry }> {
-  if (!/^[A-Za-z0-9_-]{6,20}$/.test(videoId)) throw new Error("invalid video id");
-  const entry = await getManifestEntry(env, videoId);
-  if (!entry || entry.status !== "processing") throw new Error(`video ${videoId} is not currently claimed for processing`);
-  const accessToken = await getYouTubeAccessToken(env);
-  return { video: await getVideo(env, accessToken, videoId), entry };
 }
 
 export type ChunkTranscriptionResult = {
@@ -221,16 +235,16 @@ export async function handleResolverTranscription(
   chunkIndex: number,
   body: BodyInit,
   contentType: string,
+  startedAt: string,
 ): Promise<ChunkTranscriptionResult> {
-  const manifestEntry = await getManifestEntry(env, videoId);
-  if (manifestEntry?.status === "completed") {
-    return { videoId, status: "completed", chunkIndex, path: manifestEntry.path };
+  const entry = await getManifestEntry(env, videoId);
+  if (entry?.status === "completed") {
+    return { videoId, status: "completed", chunkIndex, path: entry.path };
   }
-  if (manifestEntry?.status === "finalizing") {
-    return { videoId, status: "finalizing", chunkIndex, workflowId: manifestEntry.finalizationId };
+  if (entry?.status === "finalizing") {
+    return { videoId, status: "finalizing", chunkIndex, workflowId: entry.finalizationId };
   }
-
-  const { video, entry } = await claimedVideo(env, videoId);
+  if (entry?.status !== "processing" || entry.mac || entry.startedAt !== startedAt) throw new Error("resolver claim superseded");
   const totalChunks = entry.totalChunks || 1;
   const chunkSeconds = entry.chunkSeconds || parsePositiveInt(env.TRANSCRIPTION_CHUNK_SECONDS, DEFAULT_TRANSCRIPTION_CHUNK_SECONDS);
   if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= totalChunks) {
@@ -241,14 +255,16 @@ export async function handleResolverTranscription(
   let updatedEntry = entry;
 
   if (cached) {
-    if (!(entry.completedChunks || []).includes(chunkIndex)) {
-      updatedEntry = await recordChunkCompleted(env, videoId, chunkIndex);
-    }
+    // 上次可能已寫入逐字稿，但尚未更新下一段索引就斷線。
+    updatedEntry = await recordChunkCompleted(env, videoId, chunkIndex, startedAt);
   } else {
     const expected = entry.nextChunkIndex || 0;
     if (chunkIndex !== expected) throw new Error(`unexpected chunk ${chunkIndex}; next expected chunk is ${expected}`);
 
+    const video = await getVideo(env, await getYouTubeAccessToken(env), videoId);
     try {
+      if (video.privacyStatus !== "unlisted") throw new Error("video is no longer unlisted");
+      if (changedDuration(video, entry)) throw new Error(`${SOURCE_CHANGED} recording duration changed before transcription`);
       const transcript = await transcribeAudioUpload(env, body, contentType);
       const chunk: StoredTranscriptChunk = {
         version: 1,
@@ -257,19 +273,19 @@ export async function handleResolverTranscription(
         offsetSeconds: chunkIndex * chunkSeconds,
         transcript,
       };
-      await putStoredChunk(env, chunk);
-      updatedEntry = await recordChunkCompleted(env, videoId, chunkIndex);
+      await putStoredChunk(env, chunk, startedAt);
+      updatedEntry = await recordChunkCompleted(env, videoId, chunkIndex, startedAt);
     } catch (error) {
       if (error instanceof GroqRateLimitError) {
-        await deferVideo(env, video, error.retryAfterSeconds, error);
+        const retryAfterAt = await deferVideo(env, video, error.retryAfterSeconds, error, startedAt);
         return {
           videoId,
           status: "deferred",
           chunkIndex,
-          retryAfterAt: new Date(Date.now() + error.retryAfterSeconds * 1000).toISOString(),
+          retryAfterAt,
         };
       }
-      await failVideo(env, video, error);
+      await failVideo(env, video, error, startedAt);
       return { videoId, status: "failed", chunkIndex };
     }
   }
@@ -277,7 +293,7 @@ export async function handleResolverTranscription(
   const completedChunks = normalizedCompletedChunks(totalChunks, updatedEntry.completedChunks);
   if (completedChunks.length >= totalChunks) {
     try {
-      const workflowId = await dispatchFinalization(env, videoId);
+      const workflowId = await createFinalizationWorkflow(env, videoId, updatedEntry);
       return { videoId, status: "finalizing", chunkIndex, workflowId, completedChunks: completedChunks.length, totalChunks };
     } catch (error) {
       return { videoId, status: "failed", chunkIndex };
@@ -296,6 +312,7 @@ export async function handleResolverTranscription(
 
 export type ResolverCallbackPayload = {
   videoId: string;
+  claimStartedAt: string;
   audioUrl?: string;
   error?: string;
   errorCode?: string;
@@ -322,12 +339,12 @@ export async function handleResolverCallback(
   if (entry?.status === "finalizing") {
     return { videoId: payload.videoId, status: "ignored" };
   }
-  if (!entry || entry.status !== "processing") {
+  if (entry?.status !== "processing" || entry.mac || entry.startedAt !== payload.claimStartedAt) {
     throw new Error(`video ${payload.videoId} is not currently claimed for processing`);
   }
 
-  const accessToken = await getYouTubeAccessToken(env);
-  const video = await getVideo(env, accessToken, payload.videoId);
+  // 上游失敗也要能記下原因，錯誤回呼不能再次依賴 YouTube。
+  const video = { id: payload.videoId, title: entry.title };
 
   if (payload.error) {
     if (payload.errorCode === "youtube_bot_blocked") {
@@ -335,26 +352,23 @@ export async function handleResolverCallback(
       const retryAfterSeconds = Number.isFinite(requestedRetry)
         ? Math.min(24 * 60 * 60, Math.max(5 * 60, Math.ceil(requestedRetry)))
         : 2 * 60 * 60;
-      const retryAfterAt = new Date(Date.now() + retryAfterSeconds * 1000).toISOString();
-      await deferVideo(
+      const retryAfterAt = await deferVideo(
         env,
         video,
         retryAfterSeconds,
         new Error(`${YOUTUBE_BOT_BLOCK_MARKER} YouTube requested bot verification: ${payload.error}`),
+        payload.claimStartedAt,
       );
       return { videoId: payload.videoId, status: "deferred", retryAfterAt };
     }
 
-    await failVideo(env, video, new Error(`resolver failed: ${payload.error}`));
-    return { videoId: payload.videoId, status: "failed" };
+    const recorded = await failVideo(env, video, new Error(`resolver failed: ${payload.error}`), payload.claimStartedAt);
+    return { videoId: payload.videoId, status: recorded ? "failed" : "ignored" };
   }
 
   if (payload.audioUrl) {
-    await failVideo(env, video, new Error("legacy direct-audio resolver callbacks are no longer supported"));
-    return { videoId: payload.videoId, status: "failed" };
+    const recorded = await failVideo(env, video, new Error("legacy direct-audio resolver callbacks are no longer supported"), payload.claimStartedAt);
+    return { videoId: payload.videoId, status: recorded ? "failed" : "ignored" };
   }
-
   throw new Error("resolver callback did not include an error diagnostic");
 }
-
-export { makeRetryableNow };

@@ -15,8 +15,11 @@ type StoredResolverJob = {
 
 export type ResolverJob = {
   videoId: string;
+  claimStartedAt: string;
   transcriptionModel: string;
   startChunkIndex: number;
+  expectedTotalChunks: number | null;
+  expectedDurationSeconds: number | null;
   chunkSeconds: number;
   expiresAt: string;
 };
@@ -47,11 +50,8 @@ export async function registerResolverRun(
   if (!isResolverJobToken(token) || !isGitHubRunId(runId)) return undefined;
   const job = await getResolverJob(env, token);
   if (!job) return undefined;
-  const entry = await getManifestEntry(env, job.videoId);
-  if (!entry?.startedAt || entry.status !== "processing") return undefined;
-
   const runUrl = resolverRunUrl(env, runId);
-  await setResolverRunMetadata(env, job.videoId, entry.startedAt, runId, runUrl);
+  await setResolverRunMetadata(env, job.videoId, job.claimStartedAt, runId, runUrl);
   return { videoId: job.videoId, runId, runUrl };
 }
 
@@ -136,7 +136,8 @@ export async function getResolverJob(
     !stored.videoId ||
     !stored.claimStartedAt ||
     !stored.expiresAt ||
-    Date.parse(stored.expiresAt) <= now
+    !(Date.parse(stored.expiresAt) > now) ||
+    !(Date.parse(stored.claimStartedAt) + parsePositiveInt(env.PROCESSING_LEASE_MINUTES, 90) * 60_000 > now)
   ) {
     return undefined;
   }
@@ -144,6 +145,7 @@ export async function getResolverJob(
   const entry = await getManifestEntry(env, stored.videoId);
   if (
     !entry ||
+    entry.mac ||
     entry.status !== "processing" ||
     entry.startedAt !== stored.claimStartedAt
   ) {
@@ -152,8 +154,12 @@ export async function getResolverJob(
 
   return {
     videoId: stored.videoId,
+    claimStartedAt: stored.claimStartedAt,
     transcriptionModel: entry.transcriptionModel || env.GROQ_TRANSCRIPTION_MODEL || "whisper-large-v3",
-    startChunkIndex: entry.nextChunkIndex || 0,
+    startChunkIndex: entry.nextChunkIndex ?? 0,
+    // 不從下載到的音訊反推預期長度，缺欄位時由 Actions 回報並停止。
+    expectedTotalChunks: entry.totalChunks ?? null,
+    expectedDurationSeconds: entry.durationSeconds ?? null,
     chunkSeconds: entry.chunkSeconds || parsePositiveInt(env.TRANSCRIPTION_CHUNK_SECONDS, DEFAULT_TRANSCRIPTION_CHUNK_SECONDS),
     expiresAt: stored.expiresAt,
   };

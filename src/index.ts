@@ -1,7 +1,8 @@
 import type { Env, ScheduledController, WaitUntilContext } from "./types";
 import { handleDashboardRequest } from "./dashboard";
 import { faviconResponse } from "./favicon";
-import { getManifestEntry, loadManifest, makeRetryableNow, resetVideo } from "./state";
+import { handleMacRequest } from "./mac";
+import { getManifestEntry, loadManifest, resetVideo } from "./state";
 import {
   handleResolverCallback,
   handleResolverTranscription,
@@ -15,7 +16,7 @@ import { getResolverJob, isGitHubRunId, isResolverJobToken, registerResolverRun 
 
 export { FinalizeMeetingWorkflow } from "./finalize-workflow";
 
-const PIPELINE_VERSION = "d1-workers-ai-v1.7+dashboard-v1.4+favicon-v1";
+const PIPELINE_VERSION = "d1-workers-ai-v1.8+dashboard-v1.5+favicon-v1+mac-v1";
 
 function isAdmin(request: Request, env: Env): boolean {
   const auth = request.headers.get("authorization");
@@ -58,6 +59,13 @@ function configError(env: Env): Response | null {
 async function handleFetch(request: Request, env: Env, ctx: WaitUntilContext): Promise<Response> {
   const url = new URL(request.url);
 
+  if (url.pathname.startsWith("/mac/v1/")) {
+    const response = handleMacRequest(request, env, url.pathname);
+    // 即使客戶端在末段入庫後斷線，也讓建立 Workflow 的請求跑完。
+    if (url.pathname === "/mac/v1/chunk") ctx.waitUntil(response);
+    return response;
+  }
+
   if (request.method === "GET" && (url.pathname === "/favicon.svg" || url.pathname === "/favicon.ico")) {
     return faviconResponse();
   }
@@ -80,7 +88,7 @@ async function handleFetch(request: Request, env: Env, ctx: WaitUntilContext): P
 
     const entries = await Promise.all(
       baseEntries.map(async (entry) => {
-        if (!entry.finalizationId) return entry;
+        if (entry.status !== "finalizing" || !entry.finalizationId) return entry;
         try {
           const [instance, finalizationProgress] = await Promise.all([
             env.FINALIZE_WORKFLOW.get(entry.finalizationId),
@@ -124,7 +132,7 @@ async function handleFetch(request: Request, env: Env, ctx: WaitUntilContext): P
       );
     }
 
-    return jsonResponse({ videoId, reset: await resetVideo(env, videoId) });
+    return jsonResponse({ videoId, reset: await resetVideo(env, videoId, existing) });
   }
 
   if (request.method === "POST" && url.pathname === "/admin/workers-ai-smoke") {
@@ -187,15 +195,18 @@ async function handleFetch(request: Request, env: Env, ctx: WaitUntilContext): P
   if (request.method === "POST" && url.pathname === "/resolver/transcribe") {
     const videoId = request.headers.get("x-video-id")?.trim() || "";
     if (!/^[A-Za-z0-9_-]{6,20}$/.test(videoId)) return jsonResponse({ error: "invalid or missing x-video-id" }, 400);
-    const chunkIndex = Number.parseInt(request.headers.get("x-chunk-index") || "0", 10);
-    if (!Number.isInteger(chunkIndex) || chunkIndex < 0) return jsonResponse({ error: "invalid x-chunk-index" }, 400);
+    const job = await getResolverJob(env, request.headers.get("x-resolver-job-token") || "");
+    if (!job || job.videoId !== videoId) return jsonResponse({ error: "resolver job is expired or no longer active" }, 410);
+    const index = request.headers.get("x-chunk-index") || "";
+    if (!/^(0|[1-9]\d*)$/.test(index)) return jsonResponse({ error: "invalid x-chunk-index" }, 400);
+    const chunkIndex = Number(index);
     const contentType = request.headers.get("content-type") || "";
     if (!contentType.toLowerCase().startsWith("multipart/form-data;")) {
       return jsonResponse({ error: "resolver transcription upload must use multipart/form-data" }, 415);
     }
     if (!request.body) return jsonResponse({ error: "missing transcription upload body" }, 400);
 
-    const result = await handleResolverTranscription(env, videoId, chunkIndex, request.body, contentType);
+    const result = await handleResolverTranscription(env, videoId, chunkIndex, request.body, contentType, job.claimStartedAt);
     const status = result.status === "failed" ? 500 : result.status === "deferred" ? 202 : 200;
     return jsonResponse(result, status);
   }
@@ -209,8 +220,11 @@ async function handleFetch(request: Request, env: Env, ctx: WaitUntilContext): P
       retryAfterSeconds?: number;
     };
     if (!payload.videoId) return jsonResponse({ error: "missing videoId" }, 400);
+    const job = await getResolverJob(env, request.headers.get("x-resolver-job-token") || "");
+    if (!job || job.videoId !== payload.videoId) return jsonResponse({ error: "resolver job is expired or no longer active" }, 410);
     const result = await handleResolverCallback(env, {
       videoId: payload.videoId,
+      claimStartedAt: job.claimStartedAt,
       ...(payload.audioUrl ? { audioUrl: payload.audioUrl } : {}),
       ...(payload.error ? { error: payload.error } : {}),
       ...(payload.errorCode ? { errorCode: payload.errorCode } : {}),
@@ -242,11 +256,9 @@ async function handleFetch(request: Request, env: Env, ctx: WaitUntilContext): P
         409,
       );
     }
-    if (existing?.status === "failed" || existing?.status === "waiting") await makeRetryableNow(env, videoId);
-
-    if (url.searchParams.get("wait") === "1") return jsonResponse(await runSingleVideo(env, videoId));
-    ctx.waitUntil(runSingleVideo(env, videoId).then(console.log).catch(console.error));
-    return jsonResponse({ accepted: true, videoId, resumed: Boolean(existing) }, 202);
+    if (url.searchParams.get("wait") === "1") return jsonResponse(await runSingleVideo(env, videoId, true));
+    ctx.waitUntil(runSingleVideo(env, videoId, true).then(console.log).catch(console.error));
+    return jsonResponse({ accepted: true, videoId }, 202);
   }
 
   if (request.method === "POST" && url.pathname.startsWith("/process/")) {

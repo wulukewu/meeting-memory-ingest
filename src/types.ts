@@ -1,7 +1,6 @@
 export interface FinalizeWorkflowParams {
   videoId: string;
   workflowId: string;
-  resumeSummaries?: boolean;
 }
 
 export interface Env {
@@ -17,10 +16,12 @@ export interface Env {
   YOUTUBE_REFRESH_TOKEN: string;
   GITHUB_TOKEN: string;
   ADMIN_TOKEN: string;
+  MAC_WORKER_TOKEN?: string;
   RESOLVER_GITHUB_TOKEN: string;
 
   // Wrangler / Dashboard vars
   YOUTUBE_PLAYLIST_ID: string;
+  MAC_CHANNEL_ID?: string;
   WORKER_PUBLIC_URL: string;
   RESOLVER_GITHUB_OWNER: string;
   RESOLVER_GITHUB_REPO: string;
@@ -59,6 +60,7 @@ export interface VideoRecord {
   privacyStatus: string;
   durationIso?: string;
   durationSeconds?: number;
+  channelId?: string;
   channelTitle?: string;
 }
 
@@ -133,9 +135,12 @@ export interface ManifestEntry {
   totalChunks?: number;
   nextChunkIndex?: number;
   completedChunks?: number[];
+  summaryParts?: number;
+  savedSummaries?: number;
   finalizationId?: string;
   resolverRunId?: string;
   resolverRunUrl?: string;
+  mac?: { expiresAt: string; groqUntil?: string; youtubeUntil?: string };
   updatedAt?: string;
 }
 
@@ -148,6 +153,8 @@ export interface Manifest {
 export interface ClaimResult {
   claimed: boolean;
   reason?: string;
+  groqCooldownUntil?: string;
+  youtubeCooldownUntil?: string;
   attempts?: number;
   entry?: ManifestEntry;
 }
@@ -157,6 +164,9 @@ export interface RunResult {
   scanned: number;
   eligible: number;
   claimed: number;
+  groqCooldownUntil?: string;
+  youtubeCooldownUntil?: string;
+  playlistPartial?: boolean;
   dispatched: string[];
   completed: string[];
   skipped: Array<{ videoId: string; reason: string }>;

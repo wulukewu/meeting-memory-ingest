@@ -1,6 +1,7 @@
 import type { Env, StoredTranscriptChunk } from "./types";
 import type { PartialSummary } from "./groq";
-import { ensureStateSchema } from "./state";
+import { ensureStateSchema, getRuntimeMeta } from "./state";
+import { eventAfterChange } from "./video-events";
 
 const MAX_D1_CHUNK_BYTES = 1_900_000;
 
@@ -29,8 +30,7 @@ export async function getStoredChunk(
   return parsed;
 }
 
-export async function putStoredChunk(env: Env, chunk: StoredTranscriptChunk): Promise<void> {
-  await ensureStateSchema(env);
+export function encodeChunk(chunk: StoredTranscriptChunk) {
   const payload = JSON.stringify(chunk);
   const payloadBytes = encodedBytes(payload);
   if (payloadBytes > MAX_D1_CHUNK_BYTES) {
@@ -38,16 +38,26 @@ export async function putStoredChunk(env: Env, chunk: StoredTranscriptChunk): Pr
       `transcript chunk ${chunk.videoId}#${chunk.chunkIndex} is ${payloadBytes} bytes; D1 chunk guard is ${MAX_D1_CHUNK_BYTES}`,
     );
   }
+  return { payload, payloadBytes };
+}
 
+export async function putStoredChunk(env: Env, chunk: StoredTranscriptChunk, startedAt: string): Promise<void> {
+  await ensureStateSchema(env);
+  const { payload, payloadBytes } = encodeChunk(chunk);
   const nowIso = new Date().toISOString();
-  await env.QUEUE_DB.prepare(
+  const insert = env.QUEUE_DB.prepare(
     `INSERT INTO transcript_chunks (video_id,chunk_index,payload_json,payload_bytes,completed_at)
-     VALUES (?,?,?,?,?)
-     ON CONFLICT(video_id,chunk_index) DO UPDATE SET
-       payload_json=excluded.payload_json,
-       payload_bytes=excluded.payload_bytes,
-       completed_at=excluded.completed_at`,
-  ).bind(chunk.videoId, chunk.chunkIndex, payload, payloadBytes, nowIso).run();
+     SELECT video_id, ?, ?, ?, ? FROM videos
+     WHERE video_id=? AND status='processing' AND started_at=? AND next_chunk_index=?
+       AND NOT EXISTS (SELECT 1 FROM mac_jobs WHERE video_id=videos.video_id)
+     ON CONFLICT(video_id,chunk_index) DO NOTHING`,
+  ).bind(chunk.chunkIndex, payload, payloadBytes, nowIso, chunk.videoId, startedAt, chunk.chunkIndex);
+  const [result] = await env.QUEUE_DB.batch([
+    insert, eventAfterChange(env, chunk.videoId, "chunk", nowIso, { part: chunk.chunkIndex + 1 }),
+  ]);
+  if (Number(result.meta.changes) !== 1 && !(await getStoredChunk(env, chunk.videoId, chunk.chunkIndex))) {
+    throw new Error("resolver claim superseded or out-of-order chunk");
+  }
 }
 
 export async function getStoredChunks(env: Env, videoId: string, totalChunks: number): Promise<StoredTranscriptChunk[]> {
@@ -60,18 +70,39 @@ export async function getStoredChunks(env: Env, videoId: string, totalChunks: nu
   return chunks;
 }
 
-export async function putSummaryInputs(env: Env, videoId: string, inputs: string[]): Promise<void> {
-  await ensureStateSchema(env);
+const ownsFinalization = "EXISTS (SELECT 1 FROM videos WHERE video_id=? AND status='finalizing' AND finalization_id=?)";
+
+// 只有輸入內容、模型與提示版本完全相同才沿用，不能用相同段數推論輸入沒變。
+export async function prepareSummaryInputs(
+  env: Env, videoId: string, workflowId: string, title: string, inputs: string[],
+): Promise<number[]> {
+  const key = `summary_config:${videoId}`;
+  const signature = JSON.stringify(["quality-v1", env.SUMMARY_MODEL, title]);
+  if ((await getRuntimeMeta(env, key))?.value === signature) {
+    const { results } = await env.QUEUE_DB.prepare(
+      `SELECT i.part_index, i.input_text, o.completed_at FROM summary_inputs i
+       LEFT JOIN summary_outputs o ON o.video_id=i.video_id AND o.part_index=i.part_index
+       WHERE i.video_id=? ORDER BY i.part_index`,
+    ).bind(videoId).all<{ part_index: number; input_text: string; completed_at: string | null }>();
+    if (results.length === inputs.length && results.every((row, i) => row.part_index === i && row.input_text === inputs[i])) {
+      return results.filter((row) => row.completed_at).map((row) => row.part_index);
+    }
+  }
   const nowIso = new Date().toISOString();
-  await env.QUEUE_DB.batch([
-    env.QUEUE_DB.prepare("DELETE FROM summary_outputs WHERE video_id = ?").bind(videoId),
-    env.QUEUE_DB.prepare("DELETE FROM summary_inputs WHERE video_id = ?").bind(videoId),
+  const [config] = await env.QUEUE_DB.batch([
+    env.QUEUE_DB.prepare(
+      `INSERT OR REPLACE INTO runtime_meta (key,value,updated_at) SELECT ?,?,? WHERE ${ownsFinalization}`,
+    ).bind(key, signature, nowIso, videoId, workflowId),
+    env.QUEUE_DB.prepare(`DELETE FROM summary_outputs WHERE video_id=? AND ${ownsFinalization}`).bind(videoId, videoId, workflowId),
+    env.QUEUE_DB.prepare(`DELETE FROM summary_inputs WHERE video_id=? AND ${ownsFinalization}`).bind(videoId, videoId, workflowId),
     ...inputs.map((input, index) =>
       env.QUEUE_DB.prepare(
-        "INSERT INTO summary_inputs (video_id,part_index,input_text,created_at) VALUES (?,?,?,?)",
-      ).bind(videoId, index, input, nowIso),
+        `INSERT INTO summary_inputs (video_id,part_index,input_text,created_at) SELECT ?,?,?,? WHERE ${ownsFinalization}`,
+      ).bind(videoId, index, input, nowIso, videoId, workflowId),
     ),
   ]);
+  if (Number(config.meta.changes) !== 1) throw new Error("summary workflow superseded");
+  return [];
 }
 
 export async function getSummaryInput(env: Env, videoId: string, index: number): Promise<string> {
@@ -88,16 +119,27 @@ export async function putSummaryOutput(
   videoId: string,
   index: number,
   value: PartialSummary,
+  workflowId: string,
 ): Promise<void> {
   await ensureStateSchema(env);
   const nowIso = new Date().toISOString();
-  await env.QUEUE_DB.prepare(
+  const payload = JSON.stringify(value);
+  const insert = env.QUEUE_DB.prepare(
     `INSERT INTO summary_outputs (video_id,part_index,payload_json,completed_at)
-     VALUES (?,?,?,?)
-     ON CONFLICT(video_id,part_index) DO UPDATE SET
-       payload_json=excluded.payload_json,
-       completed_at=excluded.completed_at`,
-  ).bind(videoId, index, JSON.stringify(value), nowIso).run();
+     SELECT video_id,part_index,?,? FROM summary_inputs WHERE video_id=? AND part_index=? AND ${ownsFinalization}
+     ON CONFLICT(video_id,part_index) DO NOTHING`,
+  ).bind(payload, nowIso, videoId, index, videoId, workflowId);
+  const [result] = await env.QUEUE_DB.batch([
+    insert, eventAfterChange(env, videoId, "summary", nowIso, { part: index + 1 }),
+    env.QUEUE_DB.prepare(
+      `UPDATE videos SET updated_at=? WHERE video_id=? AND status='finalizing' AND finalization_id=? AND changes()=1`,
+    ).bind(nowIso, videoId, workflowId),
+  ]);
+  if (Number(result.meta.changes) === 1) return;
+  const replay = await env.QUEUE_DB.prepare(
+    `SELECT 1 FROM summary_outputs WHERE video_id=? AND part_index=? AND payload_json=? AND ${ownsFinalization}`,
+  ).bind(videoId, index, payload, videoId, workflowId).first();
+  if (!replay) throw new Error("summary workflow superseded or conflicting checkpoint");
 }
 
 export async function getSummaryOutputs(
@@ -154,8 +196,11 @@ export async function getFinalizationProgress(
 export async function cleanupVideoWork(env: Env, videoId: string): Promise<void> {
   await ensureStateSchema(env);
   await env.QUEUE_DB.batch([
-    env.QUEUE_DB.prepare("DELETE FROM summary_outputs WHERE video_id = ?").bind(videoId),
-    env.QUEUE_DB.prepare("DELETE FROM summary_inputs WHERE video_id = ?").bind(videoId),
-    env.QUEUE_DB.prepare("DELETE FROM transcript_chunks WHERE video_id = ?").bind(videoId),
+    env.QUEUE_DB.prepare("DELETE FROM runtime_meta WHERE key=? AND EXISTS (SELECT 1 FROM videos WHERE video_id=? AND status='completed')")
+      .bind(`summary_config:${videoId}`, videoId),
+    ...["summary_outputs", "summary_inputs", "transcript_chunks"].map((table) =>
+      env.QUEUE_DB.prepare(`DELETE FROM ${table} WHERE video_id=? AND EXISTS (SELECT 1 FROM videos WHERE video_id=? AND status='completed')`)
+        .bind(videoId, videoId),
+    ),
   ]);
 }

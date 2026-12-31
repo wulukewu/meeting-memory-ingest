@@ -16,7 +16,18 @@ describe("public-safe resolver workflow", () => {
     expect(workflow).not.toMatch(/^\s+callback_url:/m);
     expect(workflow).not.toMatch(/^\s+transcription_model:/m);
     expect(workflow).not.toMatch(/^\s+start_chunk_index:/m);
+    expect(workflow).not.toMatch(/^\s+expected_total_chunks:/m);
+    expect(workflow).not.toMatch(/^\s+expected_duration_seconds:/m);
     expect(workflow).not.toMatch(/^\s+chunk_seconds:/m);
+  });
+
+  it("keeps the ticket out of the step preamble and masks it before registration", () => {
+    expect(workflow).not.toContain("${{ inputs.resolver_job_token }}");
+    const read = workflow.indexOf(".inputs.resolver_job_token // empty");
+    const mask = workflow.indexOf('echo "::add-mask::$RESOLVER_JOB_TOKEN"');
+    expect(read).toBeGreaterThan(0);
+    expect(mask).toBeGreaterThan(read);
+    expect(workflow.indexOf('RUN_META_PAYLOAD="$(jq -n')).toBeGreaterThan(mask);
   });
 
   it("masks the resolved YouTube id before resolver tools can print it", () => {
@@ -24,6 +35,15 @@ describe("public-safe resolver workflow", () => {
     const ytDlp = workflow.indexOf("yt-dlp \\");
     expect(mask).toBeGreaterThan(0);
     expect(ytDlp).toBeGreaterThan(mask);
+  });
+
+  it("在每次下載時要求目前為不公開且識別碼與領件相同", () => {
+    const start = workflow.indexOf("yt-dlp ", workflow.indexOf("download_with_client()"));
+    const download = workflow.slice(start, workflow.indexOf("local rc=$?", start));
+    expect(download).toContain("--ignore-config");
+    expect(download).toContain('--match-filter "availability=unlisted & id=${VIDEO_ID}"');
+    expect(download).toContain('>/dev/null 2> "$ERR_FILE"');
+    expect(download).not.toContain("--cookies");
   });
 
   it("does not stream private resolver diagnostics or raw Worker JSON into Actions logs", () => {

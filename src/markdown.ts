@@ -1,5 +1,6 @@
 import type { Env, MeetingSummary, TranscriptResult, VideoRecord } from "./types";
-import { formatTimestamp, isoDate, safePathSegment, slugify } from "./util";
+import { summaryLines } from "./transcript-quality";
+import { formatTimestamp, isoDate, parseBoolean, safePathSegment, slugify } from "./util";
 
 function yamlString(value: string): string {
   return JSON.stringify(value);
@@ -23,6 +24,26 @@ function renderTopics(summary: MeetingSummary): string {
     .join("\n");
 }
 
+function renderSummaryNotes(video: VideoRecord, transcript: TranscriptResult): string {
+  const notes: string[] = [];
+  let total = 0;
+  let hasSpeech = false;
+  for (const { note, start } of summaryLines(transcript)) {
+    if (!note) {
+      hasSpeech = true;
+      continue;
+    }
+    total++;
+    if (notes.length >= 10) continue;
+    const replay = start == null ? "" : ` [回聽](https://youtu.be/${video.id}?t=${Math.max(0, Math.floor(start))})`;
+    notes.push(`> - ${note}${replay}`);
+  }
+  if (!total) return "";
+  if (total > notes.length) notes.push(`> - 另有 ${total - notes.length} 處未列出。`);
+  const status = hasSpeech ? "以下區間疑似辨識異常" : "無可靠段落，未產生摘要";
+  return `\n>\n> 摘要用轉錄檢核：${status}，下方逐字稿保留原文。\n${notes.join("\n")}`;
+}
+
 function renderTranscript(transcript: TranscriptResult): string {
   if (transcript.segments.length > 0) {
     return transcript.segments.map((segment) => `[${formatTimestamp(segment.start)}] ${segment.text}`).join("\n\n");
@@ -42,6 +63,7 @@ export function renderMeetingMarkdown(
   video: VideoRecord,
   transcript: TranscriptResult,
   summary: MeetingSummary,
+  transcriptionModel = env.GROQ_TRANSCRIPTION_MODEL,
 ): string {
   const tags = [...new Set(["meeting", "transcript", ...summary.tags])].map((tag) => safePathSegment(tag, "meeting"));
   const duration = transcript.duration || video.durationSeconds;
@@ -55,7 +77,7 @@ video_title: ${yamlString(video.title)}
 date: ${yamlString(isoDate(video.publishedAt))}
 privacy_at_ingest: ${yamlString(video.privacyStatus)}
 category: ${yamlString(safePathSegment(summary.category || "general"))}
-transcription_model: ${yamlString(env.GROQ_TRANSCRIPTION_MODEL)}
+transcription_model: ${yamlString(transcriptionModel)}
 summary_model: ${yamlString(env.SUMMARY_ENABLED === "true" ? env.SUMMARY_MODEL : "disabled")}
 ${duration != null ? `duration_seconds: ${Math.round(duration)}\n` : ""}tags: [${tags.map(yamlString).join(", ")}]
 ---
@@ -63,7 +85,7 @@ ${duration != null ? `duration_seconds: ${Math.round(duration)}\n` : ""}tags: [$
 # ${summary.title || video.title}
 
 > 來源：YouTube（${video.privacyStatus} at ingest）｜[原始影片](https://youtu.be/${video.id})  
-> 逐字稿由 \`${env.GROQ_TRANSCRIPTION_MODEL}\` 自動產生；AI 摘要可能有誤，重要決定以逐字稿與原始錄音為準。
+> 逐字稿由 \`${transcriptionModel}\` 自動產生；AI 摘要可能有誤，重要決定以逐字稿與原始錄音為準。${parseBoolean(env.SUMMARY_ENABLED, true) ? renderSummaryNotes(video, transcript) : ""}
 
 ## Summary
 

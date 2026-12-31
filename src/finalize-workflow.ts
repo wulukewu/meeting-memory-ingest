@@ -5,19 +5,19 @@ import { mergeTranscriptChunks } from "./chunks";
 import {
   combineMeetingSummaries,
   fallbackMeetingSummary,
+  retryDelaySeconds,
   summarizeTranscriptChunk,
   summaryInputChunks,
 } from "./groq";
 import { publishFinalMarkdown } from "./github";
 import { buildTranscriptPath, renderMeetingMarkdown } from "./markdown";
-import { completeVideo, failVideoById, getManifestEntry } from "./state";
+import { changedDuration, completeVideo, failVideoById, getManifestEntry, SOURCE_CHANGED } from "./state";
 import {
   cleanupVideoWork,
-  getFinalizationProgress,
   getStoredChunks,
   getSummaryInput,
   getSummaryOutputs,
-  putSummaryInputs,
+  prepareSummaryInputs,
   putSummaryOutput,
 } from "./work-store";
 import { getVideo, getYouTubeAccessToken } from "./youtube";
@@ -27,14 +27,8 @@ function parseGroqRetryAfterMs(error: Error): number | undefined {
   const marker = error.message.match(/\[groq-retry-after=(\d+)s\]/i);
   if (marker) return Math.max(1, Number.parseInt(marker[1], 10)) * 1000;
 
-  const match = error.message.match(
-    /try again in\s+(?:(\d+(?:\.\d+)?)m)?\s*(?:(\d+(?:\.\d+)?)s)?/i,
-  );
-  if (!match) return undefined;
-  const minutes = Number.parseFloat(match[1] || "0");
-  const seconds = Number.parseFloat(match[2] || "0");
-  const totalMs = Math.ceil((minutes * 60 + seconds) * 1000);
-  return totalMs > 0 ? totalMs : undefined;
+  const seconds = retryDelaySeconds(error.message);
+  return seconds ? seconds * 1000 : undefined;
 }
 
 function deterministicRetryStaggerMs(stepName: string): number {
@@ -72,7 +66,7 @@ const PUBLISH_STEP_OPTIONS = {
 
 export class FinalizeMeetingWorkflow extends WorkflowEntrypoint<Env, FinalizeWorkflowParams> {
   async run(event: WorkflowEvent<FinalizeWorkflowParams>, step: WorkflowStep) {
-    const { videoId, workflowId, resumeSummaries = false } = event.payload;
+    const { videoId, workflowId } = event.payload;
 
     // Workflow instances created before finalization ownership was introduced
     // do not carry workflowId in their persisted event payload. A legacy
@@ -87,11 +81,11 @@ export class FinalizeMeetingWorkflow extends WorkflowEntrypoint<Env, FinalizeWor
       const prepared = await step.do("prepare summary inputs", PUBLISH_STEP_OPTIONS, async () => {
         const entry = await getManifestEntry(this.env, videoId);
         if (!entry) throw new Error(`missing D1 state for ${videoId}`);
-        if (entry.status === "completed" && entry.path) {
-          return { alreadyCompleted: true, path: entry.path, summaryParts: 0 };
-        }
         if (entry.finalizationId !== workflowId) {
           throw new Error(`finalization ${workflowId} no longer owns ${videoId}`);
+        }
+        if (entry.status === "completed" && entry.path) {
+          return { alreadyCompleted: true, path: entry.path, summaryParts: 0 };
         }
 
         const transcript = mergeTranscriptChunks(
@@ -100,28 +94,14 @@ export class FinalizeMeetingWorkflow extends WorkflowEntrypoint<Env, FinalizeWor
         );
 
         let summaryParts = 0;
-        let preservedSummaries = false;
+        let completedParts: number[] = [];
         if (parseBoolean(this.env.SUMMARY_ENABLED, true)) {
           const inputs = summaryInputChunks(transcript);
           summaryParts = inputs.length;
-
-          if (resumeSummaries) {
-            const progress = await getFinalizationProgress(this.env, videoId);
-            if (
-              progress.summaryInputs !== summaryParts ||
-              progress.summaryOutputs !== summaryParts
-            ) {
-              throw new Error(
-                `cannot resume final combine for ${videoId}: expected ${summaryParts} completed summaries, found ${progress.summaryOutputs}/${progress.summaryInputs}`,
-              );
-            }
-            preservedSummaries = true;
-          } else {
-            await putSummaryInputs(this.env, videoId, inputs);
-          }
+          completedParts = await prepareSummaryInputs(this.env, videoId, workflowId, entry.title, inputs);
         }
 
-        return { alreadyCompleted: false, path: "", summaryParts, preservedSummaries };
+        return { alreadyCompleted: false, path: "", summaryParts, completedParts, title: entry.title };
       });
 
       if (prepared.alreadyCompleted) {
@@ -133,8 +113,10 @@ export class FinalizeMeetingWorkflow extends WorkflowEntrypoint<Env, FinalizeWor
         return getVideo(this.env, accessToken, videoId);
       });
 
-      if (parseBoolean(this.env.SUMMARY_ENABLED, true) && !prepared.preservedSummaries) {
+      if (parseBoolean(this.env.SUMMARY_ENABLED, true)) {
+        const completedParts = new Set(prepared.completedParts);
         for (let index = 0; index < prepared.summaryParts; index += 1) {
+          if (completedParts.has(index)) continue;
           const input = await step.do(
             `load summary input ${index + 1}`,
             PUBLISH_STEP_OPTIONS,
@@ -147,7 +129,7 @@ export class FinalizeMeetingWorkflow extends WorkflowEntrypoint<Env, FinalizeWor
             async () =>
               summarizeTranscriptChunk(
                 this.env,
-                video,
+                { ...video, title: prepared.title || video.title },
                 input,
                 index,
                 prepared.summaryParts,
@@ -157,12 +139,12 @@ export class FinalizeMeetingWorkflow extends WorkflowEntrypoint<Env, FinalizeWor
           await step.do(
             `checkpoint summary part ${index + 1}`,
             PUBLISH_STEP_OPTIONS,
-            async () => putSummaryOutput(this.env, videoId, index, partial),
+            async () => putSummaryOutput(this.env, videoId, index, partial, workflowId),
           );
         }
       }
 
-      const summary: MeetingSummary = parseBoolean(this.env.SUMMARY_ENABLED, true)
+      const summary: MeetingSummary = parseBoolean(this.env.SUMMARY_ENABLED, true) && prepared.summaryParts > 0
         ? await step.do("combine meeting summary", SUMMARY_STEP_OPTIONS, async () => {
             const partials = await getSummaryOutputs(this.env, videoId, prepared.summaryParts);
             return combineMeetingSummaries(this.env, video, partials);
@@ -180,10 +162,11 @@ export class FinalizeMeetingWorkflow extends WorkflowEntrypoint<Env, FinalizeWor
           await getStoredChunks(this.env, videoId, entry.totalChunks || 1),
           entry.durationSeconds,
         );
-        const outputPath = buildTranscriptPath(this.env, video, summary);
-        const markdown = renderMeetingMarkdown(this.env, video, transcript, summary);
-        await publishFinalMarkdown(this.env, outputPath, markdown, videoId);
-        return outputPath;
+        const current = await getVideo(this.env, await getYouTubeAccessToken(this.env), videoId);
+        if (changedDuration(current, entry)) throw new Error(`${SOURCE_CHANGED} recording duration changed before publishing`);
+        const outputPath = buildTranscriptPath(this.env, current, summary);
+        const markdown = renderMeetingMarkdown(this.env, current, transcript, summary, entry.transcriptionModel);
+        return publishFinalMarkdown(this.env, outputPath, markdown, videoId, workflowId);
       });
 
       await step.do("mark meeting completed", PUBLISH_STEP_OPTIONS, async () => {

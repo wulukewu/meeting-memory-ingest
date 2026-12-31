@@ -33,7 +33,6 @@ jobs:
 
       - name: Resolve, download, split, and transcribe
         env:
-          RESOLVER_JOB_TOKEN: ${{ inputs.resolver_job_token }}
           WORKER_URL: ${{ inputs.worker_url }}
           WORKER_ADMIN_TOKEN: ${{ secrets.WORKER_ADMIN_TOKEN }}
           WG_CONF: ${{ secrets.WG_CONF }}
@@ -41,10 +40,13 @@ jobs:
         run: |
           set -uo pipefail
 
+          # Step env values are logged before the script can mask them.
+          RESOLVER_JOB_TOKEN="$(jq -r '.inputs.resolver_job_token // empty' "$GITHUB_EVENT_PATH")"
           if [[ ! "$RESOLVER_JOB_TOKEN" =~ ^[0-9a-fA-F-]{36}$ ]]; then
             echo "Invalid resolver job token" >&2
             exit 2
           fi
+          echo "::add-mask::$RESOLVER_JOB_TOKEN"
           if [[ ! "$WORKER_URL" =~ ^https:// ]]; then
             echo "Worker URL must use https" >&2
             exit 2
@@ -101,7 +103,9 @@ jobs:
 
           VIDEO_ID="$(jq -r '.videoId // empty' /tmp/resolver-job.json)"
           TRANSCRIPTION_MODEL="$(jq -r '.transcriptionModel // empty' /tmp/resolver-job.json)"
-          START_CHUNK_INDEX="$(jq -r '.startChunkIndex // empty' /tmp/resolver-job.json)"
+          START_CHUNK_INDEX="$(jq -r '.startChunkIndex | numbers' /tmp/resolver-job.json)"
+          EXPECTED_TOTAL_CHUNKS="$(jq -r '.expectedTotalChunks | numbers' /tmp/resolver-job.json)"
+          EXPECTED_DURATION_SECONDS="$(jq -r '.expectedDurationSeconds | numbers' /tmp/resolver-job.json)"
           CHUNK_SECONDS="$(jq -r '.chunkSeconds // empty' /tmp/resolver-job.json)"
           CALLBACK_URL="${WORKER_URL}/resolver/callback"
 
@@ -110,19 +114,6 @@ jobs:
             exit 2
           fi
           echo "::add-mask::$VIDEO_ID"
-
-          if [[ ! "$TRANSCRIPTION_MODEL" =~ ^[A-Za-z0-9._/-]+$ ]]; then
-            echo "Worker returned an invalid transcription model" >&2
-            exit 2
-          fi
-          if [[ ! "$START_CHUNK_INDEX" =~ ^[0-9]+$ ]]; then
-            echo "Worker returned an invalid start chunk index" >&2
-            exit 2
-          fi
-          if [[ ! "$CHUNK_SECONDS" =~ ^[0-9]+$ ]] || (( CHUNK_SECONDS < 300 || CHUNK_SECONDS > 3600 )); then
-            echo "Worker returned an invalid chunk duration" >&2
-            exit 2
-          fi
 
           rm -f /tmp/resolver-job.json
           echo "Private resolver job loaded; meeting identifier is masked."
@@ -142,6 +133,63 @@ jobs:
             fi
           }
           trap cleanup_wg EXIT
+
+          post_error_callback() {
+            local http_code
+            http_code="$(curl -sS --max-time 60 \
+              -o /tmp/callback-response.json \
+              -w '%{http_code}' \
+              -X POST \
+              -H "Authorization: Bearer ${WORKER_ADMIN_TOKEN}" \
+              -H "X-Resolver-Job-Token: ${RESOLVER_JOB_TOKEN}" \
+              -H 'Content-Type: application/json' \
+              --data "$1" \
+              "$CALLBACK_URL" || true)"
+            if [[ ! "$http_code" =~ ^2 ]]; then
+              echo "Worker callback failed with HTTP ${http_code:-network-error}" >&2
+              exit 1
+            fi
+            CALLBACK_STATUS="$(jq -r '.status // empty' /tmp/callback-response.json 2>/dev/null || true)"
+            echo "Worker resolver callback status=${CALLBACK_STATUS:-unknown}."
+          }
+
+          fail_validation() {
+            # Only fixed messages and validated numbers are safe to log here.
+            echo "$1" >&2
+            cleanup_wg
+            post_error_callback "$(jq -n \
+              --arg videoId "$VIDEO_ID" \
+              --arg error "$1" \
+              '{videoId:$videoId,error:$error}')"
+            exit 1
+          }
+
+          # Deploy the Worker first. Never infer a missing claim count from the audio.
+          if [[ ! "$EXPECTED_TOTAL_CHUNKS" =~ ^[1-9][0-9]{0,3}$ ]]; then
+            fail_validation "Missing or invalid expectedTotalChunks; deploy the updated Worker first and verify the D1 claim."
+          fi
+          # Bound decimal input before Bash arithmetic to prevent octal parsing or overflow.
+          if [[ ! "$START_CHUNK_INDEX" =~ ^(0|[1-9][0-9]{0,17})$ ]]; then
+            fail_validation "Worker returned a missing or invalid startChunkIndex."
+          fi
+          if [[ ! "$CHUNK_SECONDS" =~ ^[1-9][0-9]{2,3}$ ]] || (( CHUNK_SECONDS < 300 || CHUNK_SECONDS > 3600 )); then
+            fail_validation "Worker returned an invalid chunk duration."
+          fi
+          if [[ ! "$EXPECTED_DURATION_SECONDS" =~ ^[1-9][0-9]{0,7}$ ]] ||
+             (( (EXPECTED_DURATION_SECONDS + CHUNK_SECONDS - 1) / CHUNK_SECONDS != EXPECTED_TOTAL_CHUNKS )); then
+            fail_validation "Missing or inconsistent expectedDurationSeconds; verify the Worker version and D1 claim."
+          fi
+          if [[ ! "$TRANSCRIPTION_MODEL" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            fail_validation "Worker returned an invalid transcription model."
+          fi
+
+          # 內部切點維持原時間軸。僅最後一道防溢切點延後 100 毫秒，保留整段邊界上
+          # AAC/Opus 的補齊音訊，避免產生多餘的極短檔；超過仍會多切一段並擋下。
+          CUT_TIMES=""
+          for ((boundary=1; boundary<EXPECTED_TOTAL_CHUNKS; boundary++)); do
+            CUT_TIMES+="$((boundary * CHUNK_SECONDS)),"
+          done
+          CUT_TIMES+="$((EXPECTED_TOTAL_CHUNKS * CHUNK_SECONDS)).100"
 
           BEFORE_IP="$(curl -4 -fsS --max-time 10 https://api.ipify.org || true)"
           if [[ -n "$BEFORE_IP" ]]; then
@@ -187,6 +235,8 @@ jobs:
               echo "Downloading format 140 with yt-dlp native 8 MB HTTP chunks (client=${clients})."
               set +e
               yt-dlp \
+                --ignore-config \
+                --match-filter "availability=unlisted & id=${VIDEO_ID}" \
                 --no-playlist \
                 --js-runtimes node \
                 --extractor-args "youtube:player_client=${clients}" \
@@ -198,7 +248,7 @@ jobs:
                 --newline \
                 --output "${SOURCE_PREFIX}.%(ext)s" \
                 "https://www.youtube.com/watch?v=${VIDEO_ID}" \
-                2> "$ERR_FILE"
+                >/dev/null 2> "$ERR_FILE"
               local rc=$?
               set -e
 
@@ -249,41 +299,49 @@ jobs:
 
               rm -f /tmp/meeting-chunk-*.ogg
               set +e
-              ffmpeg -nostdin -hide_banner -loglevel error -y \
+              SEGMENT_MAP="$(ffmpeg -nostdin -hide_banner -loglevel error -xerror -y \
                 -i "$SOURCE_FILE" -vn -map 0:a:0 -ac 1 -ar 16000 \
                 -c:a libopus -b:a 24k -application voip \
-                -f segment -segment_time "$CHUNK_SECONDS" -reset_timestamps 1 \
-                /tmp/meeting-chunk-%04d.ogg
+                -f segment -segment_times "$CUT_TIMES" -reset_timestamps 1 \
+                -segment_list_type csv -segment_list pipe:1 /tmp/meeting-chunk-%04d.ogg)"
               FFMPEG_RC=$?
               set -e
 
-              mapfile -t CHUNK_FILES < <(find /tmp -maxdepth 1 -type f -name 'meeting-chunk-*.ogg' -size +0c | sort)
-              if [[ $FFMPEG_RC -ne 0 || ${#CHUNK_FILES[@]} -eq 0 ]]; then
-                PAYLOAD="$(jq -n \
-                  --arg videoId "$VIDEO_ID" \
-                  --arg error "ffmpeg could not split the meeting audio for transcription" \
-                  '{videoId:$videoId,error:$error}')"
-              elif (( START_CHUNK_INDEX >= ${#CHUNK_FILES[@]} )); then
-                PAYLOAD="$(jq -n \
-                  --arg videoId "$VIDEO_ID" \
-                  --arg error "requested chunk ${START_CHUNK_INDEX}, but resolver produced only ${#CHUNK_FILES[@]} chunks" \
-                  '{videoId:$videoId,error:$error}')"
-              else
-                for chunk_file in "${CHUNK_FILES[@]}"; do
-                  CHUNK_BYTES="$(stat -c%s "$chunk_file")"
-                  if (( CHUNK_BYTES > 24000000 )); then
-                    PAYLOAD="$(jq -n \
-                      --arg videoId "$VIDEO_ID" \
-                      --arg error "compressed transcript chunk exceeds the 24 MB upload safety limit (${CHUNK_BYTES} bytes)" \
-                      '{videoId:$videoId,error:$error}')"
-                    break
-                  fi
-                done
-                if [[ -z "$PAYLOAD" ]]; then
-                  echo "Prepared ${#CHUNK_FILES[@]} compressed transcription chunks."
-                  CHUNKS_READY=1
-                fi
+              mapfile -t CHUNK_FILES < <(find /tmp -maxdepth 1 -type f -name 'meeting-chunk-*.ogg' | sort)
+              ACTUAL_TOTAL_CHUNKS="${#CHUNK_FILES[@]}"
+              if (( FFMPEG_RC != 0 )); then
+                fail_validation "ffmpeg could not split the meeting audio for transcription"
               fi
+              # Count the entire split, including cached indexes and even a very short tail.
+              if [[ "$ACTUAL_TOTAL_CHUNKS" != "$EXPECTED_TOTAL_CHUNKS" ]]; then
+                fail_validation "Chunk count mismatch: expected=${EXPECTED_TOTAL_CHUNKS}, actual=${ACTUAL_TOTAL_CHUNKS}, startChunkIndex=${START_CHUNK_INDEX}, chunkSeconds=${CHUNK_SECONDS}. No chunks uploaded."
+              fi
+              if (( START_CHUNK_INDEX >= ACTUAL_TOTAL_CHUNKS )); then
+                fail_validation "Requested startChunkIndex=${START_CHUNK_INDEX} is outside the actual ${ACTUAL_TOTAL_CHUNKS} chunks. No chunks uploaded."
+              fi
+              # 段數正確仍可能少掉片尾。FFmpeg 的清單使用整片時間；內部切點容許
+              # 100 毫秒封包誤差，片尾另容許 YouTube 整秒片長與編碼補齊的差異。
+              if ! LC_ALL=C awk -F, -v count="$EXPECTED_TOTAL_CHUNKS" -v size="$CHUNK_SECONDS" -v duration="$EXPECTED_DURATION_SECONDS" '
+                function abs(x) { return x < 0 ? -x : x }
+                NF != 3 || $1 != sprintf("meeting-chunk-%04d.ogg", NR-1) ||
+                $2 !~ /^[0-9]+[.][0-9]+$/ || $3 !~ /^[0-9]+[.][0-9]+$/ ||
+                $3 <= $2 || abs($2 - (NR-1)*size) > 0.1 ||
+                (NR < count && abs($3 - NR*size) > 0.1) ||
+                (NR == count && abs($3 - duration) > 1.25) { invalid=1 }
+                END { exit (invalid || NR != count) }
+              ' <<< "$SEGMENT_MAP"; then
+                fail_validation "Audio duration mismatch: check the split timeline and recording length. No chunks uploaded."
+              fi
+              for chunk_file in "${CHUNK_FILES[@]}"; do
+                CHUNK_BYTES="$(stat -c%s "$chunk_file")"
+                if (( CHUNK_BYTES == 0 )); then
+                  fail_validation "ffmpeg produced an empty transcript chunk. No chunks uploaded."
+                elif (( CHUNK_BYTES > 24000000 )); then
+                  fail_validation "compressed transcript chunk exceeds the 24 MB upload safety limit (${CHUNK_BYTES} bytes)"
+                fi
+              done
+              echo "Prepared ${ACTUAL_TOTAL_CHUNKS} compressed transcription chunks."
+              CHUNKS_READY=1
             fi
           fi
 
@@ -313,6 +371,7 @@ jobs:
                 -w '%{http_code}' \
                 -X POST \
                 -H "Authorization: Bearer ${WORKER_ADMIN_TOKEN}" \
+                -H "X-Resolver-Job-Token: ${RESOLVER_JOB_TOKEN}" \
                 -H "X-Video-ID: ${VIDEO_ID}" \
                 -H "X-Chunk-Index: ${chunk_index}" \
                 -F "file=@${chunk_file};type=audio/ogg" \
@@ -362,8 +421,7 @@ jobs:
               esac
             done
 
-            echo "All local chunks were uploaded without a completed/deferred terminal response." >&2
-            exit 1
+            fail_validation "All local chunks were uploaded without a completed/deferred terminal response."
           else
             if [[ -z "$PAYLOAD" ]]; then
               PAYLOAD="$(jq -n \
@@ -371,20 +429,7 @@ jobs:
                 --arg error "resolver exited without transcription chunks or diagnostic" \
                 '{videoId:$videoId,error:$error}')"
             fi
-            HTTP_CODE="$(curl -sS --max-time 60 \
-              -o /tmp/callback-response.json \
-              -w '%{http_code}' \
-              -X POST \
-              -H "Authorization: Bearer ${WORKER_ADMIN_TOKEN}" \
-              -H 'Content-Type: application/json' \
-              --data "$PAYLOAD" \
-              "$CALLBACK_URL")"
-            if [[ ! "$HTTP_CODE" =~ ^2 ]]; then
-              echo "Worker callback failed with HTTP ${HTTP_CODE}" >&2
-              exit 1
-            fi
-            CALLBACK_STATUS="$(jq -r '.status // empty' /tmp/callback-response.json 2>/dev/null || true)"
-            echo "Worker resolver callback status=${CALLBACK_STATUS:-unknown}."
+            post_error_callback "$PAYLOAD"
             if [[ "$CALLBACK_STATUS" == "deferred" ]]; then
               echo "Resolver work deferred after a recoverable YouTube access block."
               exit 0

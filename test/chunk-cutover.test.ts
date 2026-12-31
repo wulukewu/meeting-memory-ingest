@@ -26,10 +26,13 @@ function queue(oldChunkSeconds?: number, completed: number[] = [], configured?: 
         : sql.includes("FROM transcript_chunks") ? completed.map((chunk_index) => ({ video_id: video.id, chunk_index }))
         : [],
     }),
-    bind: () => ({ run: writes }),
+    bind: () => ({ run: sql.includes("video_events") ? async () => ({}) : writes }),
   });
   const env = {
-    QUEUE_DB: { prepare, batch: async () => [] },
+    QUEUE_DB: {
+      prepare,
+      batch: async (statements: { run?(): Promise<unknown> }[]) => Promise.all(statements.map((s) => s.run?.())),
+    },
     TRANSCRIPTION_CHUNK_SECONDS: configured,
   } as unknown as Env;
   return { env, writes };

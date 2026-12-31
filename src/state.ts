@@ -1,9 +1,70 @@
 import type { ClaimResult, Env, Manifest, ManifestEntry, VideoRecord } from "./types";
 import { DEFAULT_TRANSCRIPTION_CHUNK_SECONDS, chunkCount, nextPendingChunk, normalizedCompletedChunks } from "./chunks";
 import { errorMessage, parsePositiveInt, truncate } from "./util";
+import { eventAfterChange, type VideoEventKind } from "./video-events";
 
 export const YOUTUBE_BOT_BLOCK_MARKER = "[youtube_bot_blocked]";
 export const GROQ_RATE_LIMIT_MARKER = "[groq-retry-after=";
+export const SOURCE_CHANGED = "[source_changed]";
+export const PUBLICATION_CONFLICT = "[publication_conflict]";
+export const DB_NOW = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+
+export function reviewReason(error?: string): "publicationConflict" | "splitMismatch" | "durationMismatch" | undefined {
+  if (error?.includes(PUBLICATION_CONFLICT)) return "publicationConflict";
+  if (error?.startsWith("resolver failed: Chunk count mismatch:")) return "splitMismatch";
+  if (error?.startsWith("resolver failed: Audio duration mismatch:")) return "durationMismatch";
+}
+
+function failureEvent(error: string, finalizing = false): VideoEventKind {
+  if (error.includes(SOURCE_CHANGED)) return "sourceChanged";
+  const review = reviewReason(error);
+  if (review) return review;
+  if (finalizing) return "finalizationFailed";
+  if (error.startsWith("GitHub resolver dispatch failed")) return "dispatchFailed";
+  if (error.includes("yt-dlp") || error.includes("WireGuard")) return "downloadFailed";
+  if (error.startsWith("Groq ")) return "transcriptionFailed";
+  return "resolverFailed";
+}
+
+function failureRetryAt(env: Env, at: string, error: string): string | undefined {
+  if (error.includes(SOURCE_CHANGED) || reviewReason(error)) return;
+  return new Date(Date.parse(at) + parsePositiveInt(env.RETRY_FAILED_AFTER_MINUTES, 30) * 60_000).toISOString();
+}
+
+export function changedDuration(video: VideoRecord, entry: ManifestEntry): boolean {
+  return Boolean(entry.durationSeconds && (!video.durationSeconds || Math.ceil(video.durationSeconds) !== entry.durationSeconds));
+}
+
+export function hasRecordingLength(video: VideoRecord): boolean {
+  return Number.isFinite(video.durationSeconds) && (video.durationSeconds ?? 0) > 0;
+}
+
+export async function expireProcessingClaims(env: Env): Promise<void> {
+  await ensureStateSchema(env);
+  const now = Date.now();
+  const cutoff = new Date(now - parsePositiveInt(env.PROCESSING_LEASE_MINUTES, 90) * 60_000).toISOString();
+  const at = new Date(now).toISOString();
+  const expired = `status='processing' AND COALESCE(
+    (SELECT expires_at<=${DB_NOW} FROM mac_jobs WHERE video_id=videos.video_id),
+    started_at IS NULL OR started_at<=?
+  )`;
+  await env.QUEUE_DB.batch([
+    env.QUEUE_DB.prepare(
+      `INSERT INTO video_events (video_id,attempt,kind,occurred_at)
+       SELECT video_id,attempts,'expired',? FROM videos WHERE ${expired}`,
+    ).bind(at, cutoff),
+    env.QUEUE_DB.prepare(
+      `UPDATE videos SET status='failed', last_error='[lease_expired] Processing lease expired', failed_at=?, updated_at=?
+       WHERE ${expired}`,
+    ).bind(at, at, cutoff),
+    // 保留尚能重送的收據和上游冷卻期限，之後清掉成品的暫存指紋。
+    env.QUEUE_DB.prepare(
+      `DELETE FROM mac_jobs WHERE expires_at<=${DB_NOW} AND COALESCE(groq_until,'')<=${DB_NOW}
+       AND COALESCE(youtube_until,'')<=${DB_NOW}
+       AND EXISTS (SELECT 1 FROM videos WHERE video_id=mac_jobs.video_id AND status='completed')`,
+    ),
+  ]);
+}
 
 const STATE_SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS videos (
@@ -36,6 +97,16 @@ const STATE_SCHEMA_STATEMENTS = [
     PRIMARY KEY (video_id, chunk_index),
     FOREIGN KEY (video_id) REFERENCES videos(video_id) ON DELETE CASCADE
   )`,
+  `CREATE TABLE IF NOT EXISTS mac_jobs (
+    video_id TEXT PRIMARY KEY REFERENCES videos(video_id) ON DELETE CASCADE,
+    source TEXT NOT NULL,
+    profile TEXT NOT NULL,
+    lease_hash TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    receipts TEXT NOT NULL DEFAULT '[]',
+    groq_until TEXT,
+    youtube_until TEXT
+  )`,
   `CREATE TABLE IF NOT EXISTS summary_inputs (
     video_id TEXT NOT NULL,
     part_index INTEGER NOT NULL,
@@ -57,6 +128,17 @@ const STATE_SCHEMA_STATEMENTS = [
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS video_events (
+    event_id INTEGER PRIMARY KEY,
+    video_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    occurred_at TEXT NOT NULL,
+    part INTEGER,
+    total INTEGER,
+    retry_after_at TEXT
+  )`,
+  "CREATE INDEX IF NOT EXISTS idx_video_events_history ON video_events(video_id, event_id)",
   "CREATE INDEX IF NOT EXISTS idx_videos_status_updated ON videos(status, updated_at)",
   "CREATE INDEX IF NOT EXISTS idx_videos_retry_after ON videos(status, retry_after_at)",
   "CREATE INDEX IF NOT EXISTS idx_transcript_chunks_video ON transcript_chunks(video_id, chunk_index)",
@@ -100,10 +182,19 @@ type VideoRow = {
   total_chunks: number | null;
   next_chunk_index: number | null;
   finalization_id: string | null;
+  expires_at?: string;
+  groq_until?: string;
+  youtube_until?: string;
+  summary_inputs?: number;
+  summary_outputs?: number;
   updated_at: string;
 };
 
 type ChunkRow = { video_id: string; chunk_index: number; completed_at: string };
+
+// 租約、來源指紋與逐段收據不得出現在一般狀態查詢。
+const manifestColumns = "videos.*, mac_jobs.expires_at, mac_jobs.groq_until, mac_jobs.youtube_until";
+const manifestTables = "videos LEFT JOIN mac_jobs USING (video_id)";
 
 function rowToEntry(row: VideoRow, completedChunks: number[] = []): ManifestEntry {
   return {
@@ -125,6 +216,10 @@ function rowToEntry(row: VideoRow, completedChunks: number[] = []): ManifestEntr
     nextChunkIndex: row.next_chunk_index ?? undefined,
     completedChunks,
     finalizationId: row.finalization_id || undefined,
+    ...(row.expires_at ? { mac: {
+      expiresAt: row.expires_at, groqUntil: row.groq_until || undefined, youtubeUntil: row.youtube_until || undefined,
+    } } : {}),
+    ...(row.summary_inputs ? { summaryParts: row.summary_inputs, savedSummaries: row.summary_outputs ?? 0 } : {}),
     updatedAt: row.updated_at,
   };
 }
@@ -139,7 +234,7 @@ async function chunkIndexes(env: Env, videoId: string): Promise<number[]> {
 
 export async function getManifestEntry(env: Env, videoId: string): Promise<ManifestEntry | undefined> {
   await ensureStateSchema(env);
-  const row = await env.QUEUE_DB.prepare("SELECT * FROM videos WHERE video_id = ?")
+  const row = await env.QUEUE_DB.prepare(`SELECT ${manifestColumns} FROM ${manifestTables} WHERE video_id = ?`)
     .bind(videoId)
     .first<VideoRow>();
   if (!row) return undefined;
@@ -220,20 +315,31 @@ export async function setResolverRunMetadata(
     runUrl,
     registeredAt: nowIso,
   } satisfies StoredResolverRunMetadata);
-  await env.QUEUE_DB.batch([
+  const [insert] = await env.QUEUE_DB.batch([
     env.QUEUE_DB.prepare(
-      `INSERT INTO runtime_meta (key, value, updated_at) VALUES (?, ?, ?)
-       ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
-    ).bind(resolverRunKey(videoId), value, nowIso),
+      `INSERT INTO runtime_meta (key, value, updated_at)
+       SELECT ?, ?, ? FROM videos WHERE video_id=? AND started_at=? AND status='processing'
+       ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+       WHERE CASE WHEN json_valid(runtime_meta.value)
+         THEN json_extract(runtime_meta.value,'$.claimStartedAt') IS NOT ?
+           OR json_extract(runtime_meta.value,'$.runId') IS NOT ?
+         ELSE 1 END`,
+    ).bind(resolverRunKey(videoId), value, nowIso, videoId, claimStartedAt, claimStartedAt, runId),
     env.QUEUE_DB.prepare(
-      "UPDATE videos SET updated_at=? WHERE video_id=? AND started_at=? AND status='processing'",
+      "UPDATE videos SET updated_at=? WHERE video_id=? AND started_at=? AND status='processing' AND changes()=1",
     ).bind(nowIso, videoId, claimStartedAt),
+    eventAfterChange(env, videoId, "resolver", nowIso),
   ]);
+  if (Number(insert.meta.changes) === 1) return;
+  const current = await getManifestEntry(env, videoId);
+  if (current?.status !== "processing" || current.startedAt !== claimStartedAt || current.resolverRunId !== runId) {
+    throw new Error("resolver registration superseded");
+  }
 }
 
 const PLAYLIST_QUEUE_ORDER_KEY = "playlist_queue_order";
 const VIDEO_ID_PATTERN = /^[A-Za-z0-9_-]{6,20}$/;
-const MAX_QUEUE_ORDER_ITEMS = 500;
+export const MAX_QUEUE_ORDER_ITEMS = 500;
 
 export function normalizePlaylistQueueOrder(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
@@ -281,7 +387,8 @@ export function orderVideosByQueuePreference(videos: VideoRecord[], queueOrder: 
       if (a.rank !== undefined && b.rank !== undefined) return a.rank - b.rank;
       if (a.rank !== undefined) return -1;
       if (b.rank !== undefined) return 1;
-      return a.index - b.index;
+      return Date.parse(a.video.playlistAddedAt || a.video.publishedAt)
+        - Date.parse(b.video.playlistAddedAt || b.video.publishedAt) || a.index - b.index;
     })
     .map(({ video }) => video);
 }
@@ -289,7 +396,12 @@ export function orderVideosByQueuePreference(videos: VideoRecord[], queueOrder: 
 export async function loadManifest(env: Env): Promise<{ manifest: Manifest }> {
   await ensureStateSchema(env);
   const [videoResult, chunkResult, resolverRunResult] = await Promise.all([
-    env.QUEUE_DB.prepare("SELECT * FROM videos ORDER BY updated_at DESC").all<VideoRow>(),
+    env.QUEUE_DB.prepare(
+      `SELECT ${manifestColumns},
+         CASE WHEN status='finalizing' THEN (SELECT COUNT(*) FROM summary_inputs WHERE video_id=videos.video_id) END AS summary_inputs,
+         CASE WHEN status='finalizing' THEN (SELECT COUNT(*) FROM summary_outputs WHERE video_id=videos.video_id) END AS summary_outputs
+       FROM ${manifestTables} ORDER BY updated_at DESC`,
+    ).all<VideoRow>(),
     env.QUEUE_DB.prepare("SELECT video_id, chunk_index, completed_at FROM transcript_chunks ORDER BY video_id, chunk_index")
       .all<ChunkRow>(),
     env.QUEUE_DB.prepare("SELECT key, value FROM runtime_meta WHERE key LIKE 'resolver_run:%'")
@@ -318,71 +430,126 @@ export async function loadManifest(env: Env): Promise<{ manifest: Manifest }> {
   return { manifest: { version: 1, updatedAt, videos } };
 }
 
-export function youtubeResolverCooldownUntil(manifest: Manifest, now = Date.now()): string | undefined {
-  let latestRetryAt = 0;
+function cooldownUntil(manifest: Manifest, marker: string, provider: "youtubeUntil" | "groqUntil", now: number) {
+  let latestRetryAt = now;
   for (const entry of Object.values(manifest.videos)) {
-    if (entry.status !== "waiting" || !entry.retryAfterAt || !entry.lastError?.includes(YOUTUBE_BOT_BLOCK_MARKER)) continue;
-    const retryAt = Date.parse(entry.retryAfterAt);
-    if (Number.isFinite(retryAt) && retryAt > now && retryAt > latestRetryAt) latestRetryAt = retryAt;
+    // Mac 接走觸發限流的那支影片時，其他影片仍要遵守原冷卻時間。
+    const until = entry.mac?.[provider] ??
+      (entry.status === "waiting" && entry.lastError?.includes(marker) ? entry.retryAfterAt : undefined);
+    if (until && Date.parse(until) > latestRetryAt) latestRetryAt = Date.parse(until);
   }
-  return latestRetryAt > 0 ? new Date(latestRetryAt).toISOString() : undefined;
+  return latestRetryAt > now ? new Date(latestRetryAt).toISOString() : undefined;
+}
+
+export function youtubeResolverCooldownUntil(manifest: Manifest, now = Date.now()): string | undefined {
+  return cooldownUntil(manifest, YOUTUBE_BOT_BLOCK_MARKER, "youtubeUntil", now);
 }
 
 export function groqTranscriptionCooldownUntil(manifest: Manifest, now = Date.now()): string | undefined {
-  let latestRetryAt = 0;
-  for (const entry of Object.values(manifest.videos)) {
-    if (entry.status !== "waiting" || !entry.retryAfterAt || !entry.lastError?.includes(GROQ_RATE_LIMIT_MARKER)) continue;
-    const retryAt = Date.parse(entry.retryAfterAt);
-    if (Number.isFinite(retryAt) && retryAt > now && retryAt > latestRetryAt) latestRetryAt = retryAt;
-  }
-  return latestRetryAt > 0 ? new Date(latestRetryAt).toISOString() : undefined;
+  return cooldownUntil(manifest, GROQ_RATE_LIMIT_MARKER, "groqUntil", now);
 }
 
-async function insertNewClaim(env: Env, video: VideoRecord, entry: ManifestEntry, nowIso: string): Promise<boolean> {
-  await ensureStateSchema(env);
-  const result = await env.QUEUE_DB.prepare(
+// started_at 也是舊票證的所有權識別值；即時重試不得重用相同毫秒。
+export function claimTimestamp(existing?: ManifestEntry, now = Date.now()): string {
+  return new Date(Math.max(now, (Date.parse(existing?.startedAt || "") || 0) + 1)).toISOString();
+}
+
+// 兩個來源都在同一列搶所有權。另驗資料庫當下的租約和段數，防止讀取後又續約或交段。
+export function prepareClaim(
+  env: Env, videoId: string, entry: ManifestEntry, existing?: ManifestEntry, mac?: { source: string; profile: string },
+): D1PreparedStatement {
+  const values = [
+    entry.title, entry.youtubeUrl, entry.attempts, entry.startedAt, entry.transcriptionModel, entry.summaryModel ?? null,
+    entry.durationSeconds, entry.chunkSeconds, entry.totalChunks, entry.nextChunkIndex, entry.startedAt, videoId,
+  ];
+  if (!existing) return env.QUEUE_DB.prepare(
     `INSERT OR IGNORE INTO videos (
-      video_id,title,youtube_url,status,attempts,started_at,transcription_model,summary_model,
-      duration_seconds,chunk_seconds,total_chunks,next_chunk_index,updated_at
-    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-  ).bind(
-    video.id,
-    video.title,
-    `https://youtu.be/${video.id}`,
-    "processing",
-    entry.attempts,
-    entry.startedAt || nowIso,
-    entry.transcriptionModel || null,
-    entry.summaryModel || null,
-    entry.durationSeconds || null,
-    entry.chunkSeconds || null,
-    entry.totalChunks || null,
-    entry.nextChunkIndex || 0,
-    nowIso,
-  ).run();
-  return Number(result.meta.changes || 0) === 1;
+      title,youtube_url,status,attempts,started_at,transcription_model,summary_model,
+      duration_seconds,chunk_seconds,total_chunks,next_chunk_index,updated_at,video_id
+    ) VALUES (?,?,'processing',?,?,?,?,?,?,?,?,?,?)`,
+  ).bind(...values);
+
+  const guard = mac
+    ? `AND (SELECT COUNT(*) FROM transcript_chunks WHERE video_id=videos.video_id)=?
+       AND COALESCE((SELECT expires_at<=${DB_NOW} AND source=? AND profile=? AND json_array_length(receipts)=?
+         FROM mac_jobs WHERE video_id=videos.video_id),?=0)`
+    : `AND NOT EXISTS (SELECT 1 FROM mac_jobs WHERE video_id=videos.video_id
+         AND (expires_at>${DB_NOW} OR receipts<>'[]'))`;
+  return env.QUEUE_DB.prepare(
+    `UPDATE videos SET title=?, youtube_url=?, status='processing', attempts=?, started_at=?,
+       completed_at=NULL, failed_at=NULL, retry_after_at=NULL, last_error=NULL,
+       transcription_model=?, summary_model=?, duration_seconds=?, chunk_seconds=?, total_chunks=?,
+       next_chunk_index=?, finalization_id=NULL, updated_at=?
+     WHERE video_id=? AND updated_at=? AND status=? AND attempts=? ${guard}`,
+  ).bind(...values, existing.updatedAt || "", existing.status, existing.attempts,
+    ...(mac ? [entry.nextChunkIndex, mac.source, mac.profile, entry.nextChunkIndex, entry.nextChunkIndex] : []));
 }
 
-export async function claimVideo(env: Env, video: VideoRecord): Promise<ClaimResult> {
-  const now = Date.now();
-  const nowIso = new Date(now).toISOString();
-  const leaseMs = parsePositiveInt(env.PROCESSING_LEASE_MINUTES, 90) * 60_000;
+export function queueCooldowns(manifest: Manifest, now = Date.now()) {
+  return {
+    youtubeCooldownUntil: youtubeResolverCooldownUntil(manifest, now),
+    groqCooldownUntil: groqTranscriptionCooldownUntil(manifest, now),
+  };
+}
+
+export function processingUntil(env: Env, entry: ManifestEntry): number {
+  if (entry.mac) return Date.parse(entry.mac.expiresAt);
+  return Date.parse(entry.startedAt || "") + parsePositiveInt(env.PROCESSING_LEASE_MINUTES, 90) * 60_000;
+}
+
+// 掃描和領件共用相同規則。只重試失敗的工作，不修改失敗時間或提前解除上游限流。
+export function claimBlockReason(
+  env: Env,
+  video: VideoRecord,
+  existing: ManifestEntry | undefined,
+  cooldowns: ReturnType<typeof queueCooldowns>,
+  retryFailed = false,
+  now = Date.now(),
+): string | undefined {
+  if (video.privacyStatus !== "unlisted") return `video privacy is ${video.privacyStatus}; only unlisted is processed`;
+  if (existing?.status === "completed") return "already completed";
+  if (existing?.status === "finalizing") return "finalization workflow is active";
+  if (existing?.mac && existing.completedChunks?.length) return "saved transcript belongs to Mac";
   const retryMs = parsePositiveInt(env.RETRY_FAILED_AFTER_MINUTES, 30) * 60_000;
+  if (existing?.status === "processing" && processingUntil(env, existing) > now) {
+    return "processing lease is still active";
+  }
+  if (existing?.status === "waiting" && existing.retryAfterAt && now < Date.parse(existing.retryAfterAt)) {
+    return `waiting for retry window at ${existing.retryAfterAt}`;
+  }
+  if (existing?.lastError?.includes(SOURCE_CHANGED)) return "recording changed; review saved work before retrying";
+  if (!retryFailed && reviewReason(existing?.lastError)) return "automatic retries paused for review";
+  if (!hasRecordingLength(video)) return "waiting for YouTube recording duration";
+  if (!retryFailed && existing?.status === "failed" && existing.failedAt && !existing.lastError?.startsWith("[lease_expired]") && now - Date.parse(existing.failedAt) < retryMs) {
+    return "failure retry cooldown is still active";
+  }
+  if (existing?.completedChunks?.length) {
+    if (changedDuration(video, existing)) return "saved transcript chunks no longer match the video duration";
+    const size = parsePositiveInt(env.TRANSCRIPTION_CHUNK_SECONDS, DEFAULT_TRANSCRIPTION_CHUNK_SECONDS);
+    if (existing.chunkSeconds !== size) return "saved transcript chunks use a different segment length; reset inactive runtime before retrying";
+    const total = chunkCount(video.durationSeconds || existing.durationSeconds, size);
+    if ((existing.totalChunks && existing.totalChunks !== total) || existing.completedChunks.some(i => i >= total)) {
+      return "saved transcript chunks no longer match the video duration";
+    }
+    // 已有完整逐字稿，只需收尾；不需要再派下載或向 Groq 要額度。
+    if (normalizedCompletedChunks(total, existing.completedChunks).length === total) return;
+  }
+  if (cooldowns.youtubeCooldownUntil) return `YouTube resolver cooldown is active until ${cooldowns.youtubeCooldownUntil}`;
+  if (cooldowns.groqCooldownUntil) return `Groq transcription cooldown is active until ${cooldowns.groqCooldownUntil}`;
+}
 
+export async function claimVideo(env: Env, video: VideoRecord, retryFailed = false): Promise<ClaimResult> {
   const { manifest } = await loadManifest(env);
-  const resolverCooldownUntil = youtubeResolverCooldownUntil(manifest, now);
-  if (resolverCooldownUntil) {
-    return { claimed: false, reason: `YouTube resolver cooldown is active until ${resolverCooldownUntil}` };
-  }
-
-  const groqCooldownUntil = groqTranscriptionCooldownUntil(manifest, now);
-  if (groqCooldownUntil) {
-    return { claimed: false, reason: `Groq transcription cooldown is active until ${groqCooldownUntil}` };
-  }
-
+  const now = Date.now();
   const existing = manifest.videos[video.id];
+  const cooldowns = queueCooldowns(manifest, now);
+  const reason = claimBlockReason(env, video, existing, cooldowns, retryFailed, now);
+  if (reason) return { claimed: false, reason, ...(
+    reason.startsWith("Groq transcription cooldown") || reason.startsWith("YouTube resolver cooldown") ? cooldowns : {}
+  ) };
+  const nowIso = claimTimestamp(existing, now);
   const chunkSeconds = parsePositiveInt(env.TRANSCRIPTION_CHUNK_SECONDS, DEFAULT_TRANSCRIPTION_CHUNK_SECONDS);
-  const durationSeconds = Math.max(1, Math.ceil(video.durationSeconds || existing?.durationSeconds || chunkSeconds));
+  const durationSeconds = Math.ceil(video.durationSeconds!);
   const totalChunks = chunkCount(durationSeconds, chunkSeconds);
   const completedChunks = normalizedCompletedChunks(totalChunks, existing?.completedChunks);
   const nextChunkIndex = nextPendingChunk(totalChunks, completedChunks);
@@ -398,7 +565,8 @@ export async function claimVideo(env: Env, video: VideoRecord): Promise<ClaimRes
     failedAt: undefined,
     retryAfterAt: undefined,
     lastError: undefined,
-    transcriptionModel: env.GROQ_TRANSCRIPTION_MODEL,
+    mac: undefined,
+    transcriptionModel: (!existing?.mac && existing?.transcriptionModel) || env.GROQ_TRANSCRIPTION_MODEL || "whisper-large-v3",
     summaryModel: env.SUMMARY_ENABLED === "true" ? env.SUMMARY_MODEL : undefined,
     durationSeconds,
     chunkSeconds,
@@ -411,50 +579,11 @@ export async function claimVideo(env: Env, video: VideoRecord): Promise<ClaimRes
     updatedAt: nowIso,
   };
 
-  if (!existing) {
-    if (await insertNewClaim(env, video, nextEntry, nowIso)) return { claimed: true, attempts, entry: nextEntry };
-    return { claimed: false, reason: "claim lost to another worker" };
-  }
-
-  if (existing.status === "completed") return { claimed: false, reason: "already completed" };
-  if (existing.status === "finalizing") return { claimed: false, reason: "finalization workflow is active" };
-  if (existing.status === "processing" && existing.startedAt && now - Date.parse(existing.startedAt) < leaseMs) {
-    return { claimed: false, reason: "processing lease is still active" };
-  }
-  if (existing.status === "waiting" && existing.retryAfterAt && now < Date.parse(existing.retryAfterAt)) {
-    return { claimed: false, reason: `waiting for retry window at ${existing.retryAfterAt}` };
-  }
-  if (existing.status === "failed" && existing.failedAt && now - Date.parse(existing.failedAt) < retryMs) {
-    return { claimed: false, reason: "failure retry cooldown is still active" };
-  }
-
-  // Cached indexes and offsets belong to the old audio boundaries.
-  if (existing.completedChunks?.length && existing.chunkSeconds !== chunkSeconds) {
-    return { claimed: false, reason: "saved transcript chunks use a different segment length; reset inactive runtime before retrying" };
-  }
-
-  const result = await env.QUEUE_DB.prepare(
-    `UPDATE videos SET
-      title=?, youtube_url=?, status='processing', attempts=?, started_at=?,
-      completed_at=NULL, failed_at=NULL, retry_after_at=NULL, path=path, last_error=NULL,
-      transcription_model=?, summary_model=?, duration_seconds=?, chunk_seconds=?, total_chunks=?,
-      next_chunk_index=?, finalization_id=NULL, updated_at=?
-     WHERE video_id=? AND updated_at=?`,
-  ).bind(
-    video.title,
-    `https://youtu.be/${video.id}`,
-    attempts,
-    nowIso,
-    env.GROQ_TRANSCRIPTION_MODEL,
-    env.SUMMARY_ENABLED === "true" ? env.SUMMARY_MODEL : null,
-    durationSeconds,
-    chunkSeconds,
-    totalChunks,
-    nextChunkIndex,
-    nowIso,
-    video.id,
-    existing.updatedAt || "",
-  ).run();
+  const [result] = await env.QUEUE_DB.batch([
+    prepareClaim(env, video.id, nextEntry, existing),
+    eventAfterChange(env, video.id, "claimed", nowIso),
+    ...(existing?.mac ? [env.QUEUE_DB.prepare("DELETE FROM mac_jobs WHERE video_id=? AND changes()=1").bind(video.id)] : []),
+  ]);
 
   if (Number(result.meta.changes || 0) !== 1) return { claimed: false, reason: "claim lost to another worker" };
   return { claimed: true, attempts, entry: nextEntry };
@@ -464,161 +593,142 @@ export async function recordChunkCompleted(
   env: Env,
   videoId: string,
   chunkIndex: number,
+  startedAt: string,
 ): Promise<ManifestEntry> {
   const existing = await getManifestEntry(env, videoId);
-  if (!existing || existing.status !== "processing") throw new Error(`video ${videoId} is not processing`);
+  if (existing?.status !== "processing" || existing.mac || existing.startedAt !== startedAt) throw new Error("resolver claim superseded");
   const totalChunks = existing.totalChunks || 1;
   if (chunkIndex < 0 || chunkIndex >= totalChunks) throw new Error(`invalid chunk index ${chunkIndex}/${totalChunks}`);
 
   const nowIso = new Date().toISOString();
-  const completedChunks = normalizedCompletedChunks(totalChunks, [...(existing.completedChunks || []), chunkIndex]);
+  const completedChunks = normalizedCompletedChunks(totalChunks, existing.completedChunks);
+  if (!completedChunks.includes(chunkIndex)) throw new Error("transcript chunk was not stored");
   const nextChunkIndex = nextPendingChunk(totalChunks, completedChunks);
-  await env.QUEUE_DB.prepare(
-    "UPDATE videos SET next_chunk_index=?, updated_at=? WHERE video_id=?",
-  ).bind(nextChunkIndex, nowIso, videoId).run();
+  const result = await env.QUEUE_DB.prepare(
+    `UPDATE videos SET next_chunk_index=?, updated_at=?
+     WHERE video_id=? AND status='processing' AND started_at=? AND next_chunk_index<=?`,
+  ).bind(nextChunkIndex, nowIso, videoId, startedAt, nextChunkIndex).run();
+  if (Number(result.meta.changes) !== 1) throw new Error("resolver progress superseded");
 
   return { ...existing, completedChunks, nextChunkIndex, updatedAt: nowIso };
 }
 
-export async function deferVideo(env: Env, video: VideoRecord, retryAfterSeconds: number, error: unknown): Promise<void> {
-  const existing = await getManifestEntry(env, video.id);
+export async function deferVideo(env: Env, video: Pick<VideoRecord, "id" | "title">, retryAfterSeconds: number, error: unknown, startedAt: string): Promise<string> {
+  await ensureStateSchema(env);
   const nowIso = new Date().toISOString();
   const retryAt = new Date(Date.now() + Math.max(1, Math.ceil(retryAfterSeconds)) * 1000).toISOString();
-  await env.QUEUE_DB.prepare(
+  const message = truncate(errorMessage(error), 1200);
+  const update = env.QUEUE_DB.prepare(
     `UPDATE videos SET status='waiting', retry_after_at=?, last_error=?, failed_at=NULL,
-       title=?, youtube_url=?, updated_at=? WHERE video_id=?`,
+       title=?, youtube_url=?, updated_at=? WHERE video_id=? AND status='processing' AND started_at=?`,
   ).bind(
     retryAt,
-    truncate(errorMessage(error), 1200),
+    message,
     video.title,
     `https://youtu.be/${video.id}`,
     nowIso,
     video.id,
-  ).run();
-  if (!existing) throw new Error(`video ${video.id} has no D1 state to defer`);
+    startedAt,
+  );
+  const kind = message.includes(YOUTUBE_BOT_BLOCK_MARKER) ? "youtubeWait" : "groqWait";
+  const [result] = await env.QUEUE_DB.batch([update, eventAfterChange(env, video.id, kind, nowIso, { retryAt })]);
+  if (Number(result.meta.changes) !== 1) throw new Error("resolver claim superseded");
+  return retryAt;
 }
 
-export async function makeRetryableNow(env: Env, videoId: string): Promise<boolean> {
-  const existing = await getManifestEntry(env, videoId);
-  if (!existing || (existing.status !== "failed" && existing.status !== "waiting")) return false;
+export async function markFinalizing(env: Env, videoId: string, workflowId: string, owner: ManifestEntry): Promise<void> {
+  if (owner.status === "completed") throw new Error("meeting already completed");
   const nowIso = new Date().toISOString();
-  await env.QUEUE_DB.prepare(
-    "UPDATE videos SET failed_at=?, retry_after_at=?, updated_at=? WHERE video_id=?",
-  ).bind(new Date(0).toISOString(), new Date(0).toISOString(), nowIso, videoId).run();
-  return true;
-}
-
-export async function markFinalizing(env: Env, videoId: string, workflowId: string): Promise<ManifestEntry> {
-  const existing = await getManifestEntry(env, videoId);
-  if (!existing) throw new Error(`video ${videoId} has no D1 state`);
-  const nowIso = new Date().toISOString();
-  await env.QUEUE_DB.prepare(
+  const update = env.QUEUE_DB.prepare(
     `UPDATE videos SET status='finalizing', finalization_id=?, failed_at=NULL,
-       retry_after_at=NULL, last_error=NULL, updated_at=? WHERE video_id=?`,
-  ).bind(workflowId, nowIso, videoId).run();
-  return { ...existing, status: "finalizing", finalizationId: workflowId, updatedAt: nowIso };
+       retry_after_at=NULL, last_error=NULL, updated_at=?
+     WHERE video_id=? AND status=? AND started_at IS ? AND finalization_id IS ? AND attempts=?
+       AND total_chunks > 0 AND total_chunks = (
+         SELECT COUNT(*) FROM transcript_chunks
+         WHERE video_id=videos.video_id AND chunk_index >= 0 AND chunk_index < videos.total_chunks
+       )`,
+  ).bind(workflowId, nowIso, videoId, owner.status, owner.startedAt || null, owner.finalizationId || null, owner.attempts);
+  const [result] = await env.QUEUE_DB.batch([update, eventAfterChange(env, videoId, "finalizing", nowIso)]);
+  if (Number(result.meta.changes) !== 1) throw new Error("finalization claim superseded or incomplete transcript");
 }
 
 export async function completeVideo(
   env: Env,
   video: VideoRecord,
   path: string,
-  workflowId?: string,
+  workflowId: string,
 ): Promise<void> {
   await ensureStateSchema(env);
   const nowIso = new Date().toISOString();
-  const statement = workflowId
-    ? env.QUEUE_DB.prepare(
-        `UPDATE videos SET status='completed', path=?, completed_at=?, failed_at=NULL,
-           retry_after_at=NULL, last_error=NULL, finalization_id=NULL,
-           title=?, youtube_url=?, transcription_model=?, summary_model=?, updated_at=?
-         WHERE video_id=? AND status='finalizing' AND finalization_id=?`,
-      ).bind(
-        path,
-        nowIso,
-        video.title,
-        `https://youtu.be/${video.id}`,
-        env.GROQ_TRANSCRIPTION_MODEL,
-        env.SUMMARY_ENABLED === "true" ? env.SUMMARY_MODEL : null,
-        nowIso,
-        video.id,
-        workflowId,
-      )
-    : env.QUEUE_DB.prepare(
-        `UPDATE videos SET status='completed', path=?, completed_at=?, failed_at=NULL,
-           retry_after_at=NULL, last_error=NULL, finalization_id=NULL,
-           title=?, youtube_url=?, transcription_model=?, summary_model=?, updated_at=?
-         WHERE video_id=?`,
-      ).bind(
-        path,
-        nowIso,
-        video.title,
-        `https://youtu.be/${video.id}`,
-        env.GROQ_TRANSCRIPTION_MODEL,
-        env.SUMMARY_ENABLED === "true" ? env.SUMMARY_MODEL : null,
-        nowIso,
-        video.id,
-      );
-  const result = await statement.run();
-  if (workflowId && Number(result.meta.changes || 0) !== 1) {
+  const update = env.QUEUE_DB.prepare(
+    `UPDATE videos SET status='completed', path=?, completed_at=?, failed_at=NULL,
+       retry_after_at=NULL, last_error=NULL,
+       title=?, youtube_url=?, transcription_model=COALESCE(transcription_model, ?), summary_model=?, updated_at=?
+     WHERE video_id=? AND status='finalizing' AND finalization_id=? AND (path IS NULL OR path=?)`,
+  ).bind(
+    path, nowIso, video.title, `https://youtu.be/${video.id}`,
+    env.GROQ_TRANSCRIPTION_MODEL, env.SUMMARY_ENABLED === "true" ? env.SUMMARY_MODEL : null,
+    nowIso, video.id, workflowId, path,
+  );
+  const [result] = await env.QUEUE_DB.batch([update, eventAfterChange(env, video.id, "completed", nowIso)]);
+  if (Number(result.meta.changes) !== 1) {
     const current = await getManifestEntry(env, video.id);
-    if (current?.status === "completed" && current.path === path) return;
+    if (current?.status === "completed" && current.path === path && current.finalizationId === workflowId) return;
     throw new Error(`finalization ${workflowId} no longer owns ${video.id}`);
   }
 }
 
-export async function failVideo(env: Env, video: VideoRecord, error: unknown): Promise<void> {
+export async function failVideo(env: Env, video: Pick<VideoRecord, "id" | "title">, error: unknown, startedAt: string | undefined): Promise<boolean> {
+  if (!startedAt) throw new Error("missing resolver claim");
   await ensureStateSchema(env);
   const nowIso = new Date().toISOString();
-  try {
-    await env.QUEUE_DB.prepare(
-      `UPDATE videos SET status='failed', failed_at=?, retry_after_at=NULL,
-         last_error=?, finalization_id=NULL, title=?, youtube_url=?, updated_at=?
-       WHERE video_id=? AND status != 'completed'`,
-    ).bind(
-      nowIso,
-      truncate(errorMessage(error), 1200),
-      video.title,
-      `https://youtu.be/${video.id}`,
-      nowIso,
-      video.id,
-    ).run();
-  } catch (stateError) {
-    console.error("Could not record pipeline failure in D1", stateError);
-  }
+  const message = truncate(errorMessage(error), 1200);
+  const update = env.QUEUE_DB.prepare(
+    `UPDATE videos SET status='failed', failed_at=?, retry_after_at=NULL,
+       last_error=?, finalization_id=NULL, title=?, youtube_url=?, updated_at=?
+     WHERE video_id=? AND status='processing' AND started_at=?`,
+  ).bind(nowIso, message, video.title, `https://youtu.be/${video.id}`, nowIso, video.id, startedAt);
+  const retryAt = failureRetryAt(env, nowIso, message);
+  const [result] = await env.QUEUE_DB.batch([
+    update, eventAfterChange(env, video.id, failureEvent(message), nowIso, { retryAt }),
+  ]);
+  return Number(result.meta.changes) === 1;
 }
 
 export async function failVideoById(
   env: Env,
   videoId: string,
   error: unknown,
-  workflowId?: string,
+  workflowId: string,
 ): Promise<void> {
   await ensureStateSchema(env);
   const nowIso = new Date().toISOString();
-  if (workflowId) {
-    await env.QUEUE_DB.prepare(
-      `UPDATE videos SET status='failed', failed_at=?, retry_after_at=NULL,
-         last_error=?, finalization_id=NULL, updated_at=?
-       WHERE video_id=? AND status != 'completed' AND finalization_id=?`,
-    ).bind(nowIso, truncate(errorMessage(error), 1200), nowIso, videoId, workflowId).run();
-    return;
-  }
-  await env.QUEUE_DB.prepare(
+  const message = truncate(errorMessage(error), 1200);
+  const update = env.QUEUE_DB.prepare(
     `UPDATE videos SET status='failed', failed_at=?, retry_after_at=NULL,
-       last_error=?, finalization_id=NULL, updated_at=? WHERE video_id=? AND status != 'completed'`,
-  ).bind(nowIso, truncate(errorMessage(error), 1200), nowIso, videoId).run();
+       last_error=?, finalization_id=NULL, updated_at=?
+     WHERE video_id=? AND status='finalizing' AND finalization_id=?`,
+  ).bind(nowIso, message, nowIso, videoId, workflowId);
+  const retryAt = failureRetryAt(env, nowIso, message);
+  await env.QUEUE_DB.batch([
+    update, eventAfterChange(env, videoId, failureEvent(message, true), nowIso, { retryAt }),
+  ]);
 }
 
-export async function resetVideo(env: Env, videoId: string): Promise<boolean> {
-  const existing = await getManifestEntry(env, videoId);
-  if (!existing) return false;
-  await env.QUEUE_DB.batch([
-    env.QUEUE_DB.prepare("DELETE FROM summary_outputs WHERE video_id = ?").bind(videoId),
-    env.QUEUE_DB.prepare("DELETE FROM summary_inputs WHERE video_id = ?").bind(videoId),
-    env.QUEUE_DB.prepare("DELETE FROM transcript_chunks WHERE video_id = ?").bind(videoId),
-    env.QUEUE_DB.prepare("DELETE FROM runtime_meta WHERE key = ?").bind(resolverRunKey(videoId)),
-    env.QUEUE_DB.prepare("DELETE FROM videos WHERE video_id = ?").bind(videoId),
+export async function resetVideo(env: Env, videoId: string, expected: ManifestEntry): Promise<boolean> {
+  // 由外鍵連帶清除該次暫存。若檢查狀態後又被領件，不動新工作的任何資料。
+  const inactive = "video_id=? AND status IN ('failed','waiting') AND updated_at=? AND attempts=?";
+  const values = [videoId, expected.updatedAt || "", expected.attempts];
+  const [, result] = await env.QUEUE_DB.batch([
+    env.QUEUE_DB.prepare(
+      `INSERT INTO video_events (video_id,attempt,kind,occurred_at)
+       SELECT video_id,attempts,'reset',? FROM videos WHERE ${inactive}`,
+    ).bind(new Date().toISOString(), ...values),
+    env.QUEUE_DB.prepare(`DELETE FROM videos WHERE ${inactive}`).bind(...values),
+    env.QUEUE_DB.prepare(
+      "DELETE FROM runtime_meta WHERE key IN (?,?) AND NOT EXISTS (SELECT 1 FROM videos WHERE video_id=?)",
+    ).bind(`summary_config:${videoId}`, resolverRunKey(videoId), videoId),
   ]);
-  return true;
+  // D1 的 changes 也會計入外鍵連帶清除的暫存列。
+  return Number(result.meta.changes) > 0;
 }

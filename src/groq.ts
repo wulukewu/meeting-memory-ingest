@@ -1,12 +1,12 @@
 import type { Env, MeetingSummary, TranscriptResult, TranscriptSegment, VideoRecord } from "./types";
 import { toTaiwanTraditional } from "./traditional";
+import { summaryEvidence, summaryLines } from "./transcript-quality";
 import {
   errorMessage,
   formatTimestamp,
   inferCategoryFromTitle,
   parseBoolean,
   sleep,
-  splitByApproxChars,
   truncate,
 } from "./util";
 
@@ -22,17 +22,22 @@ export class GroqRateLimitError extends Error {
   }
 }
 
-function parseRetryAfterSeconds(response: Response, body: string): number {
-  const header = Number.parseFloat(response.headers.get("retry-after") || "");
-  if (Number.isFinite(header) && header > 0) return header;
+export function retryDelaySeconds(body: string): number | undefined {
+  const match = body.match(/try again in\s+(?:(\d+(?:\.\d+)?)h)?\s*(?:(\d+(?:\.\d+)?)m(?!s))?\s*(?:(\d+(?:\.\d+)?)s)?\s*(?:(\d+(?:\.\d+)?)ms)?/i);
+  if (!match) return;
+  const total = Number(match[1] || 0) * 3600 + Number(match[2] || 0) * 60
+    + Number(match[3] || 0) + Number(match[4] || 0) / 1000;
+  if (Number.isFinite(total) && total > 0) return Math.ceil(total);
+}
 
-  const match = body.match(/try again in\s+(?:(\d+(?:\.\d+)?)m)?\s*(?:(\d+(?:\.\d+)?)s)?/i);
-  if (match) {
-    const minutes = Number.parseFloat(match[1] || "0");
-    const seconds = Number.parseFloat(match[2] || "0");
-    const total = minutes * 60 + seconds;
-    if (total > 0) return total;
+function parseRetryAfterSeconds(response: Response, body: string): number {
+  const raw = response.headers.get("retry-after");
+  if (raw) {
+    const seconds = /^\d+(\.\d+)?$/.test(raw) ? Number(raw) : (Date.parse(raw) - Date.now()) / 1000;
+    if (Number.isFinite(seconds) && seconds > 0) return Math.ceil(seconds);
   }
+  const delay = retryDelaySeconds(body);
+  if (delay) return delay;
   return 30 * 60;
 }
 
@@ -189,22 +194,17 @@ async function chatJson<T>(
   }
 }
 
-function transcriptLines(transcript: TranscriptResult): string[] {
-  if (transcript.segments.length > 0) {
-    return transcript.segments.map((segment) => `[${formatTimestamp(segment.start)}] ${segment.text}`);
-  }
-  return transcript.text.split(/\n+/).filter(Boolean);
-}
-
 function normalizePartial(value: Partial<PartialSummary>): PartialSummary {
+  // 模型若照抄檢核標記，不讓它變成決議、待辦或主題。
+  const unmarked = (x: unknown): x is string => typeof x === "string" && !/\[\?×(?:\d+|次數)\]/.test(x);
   return {
     summary: typeof value.summary === "string" ? toTaiwanTraditional(value.summary) : "",
     decisions: Array.isArray(value.decisions)
-      ? value.decisions.filter((x): x is string => typeof x === "string").map(toTaiwanTraditional)
+      ? value.decisions.filter(unmarked).map(toTaiwanTraditional)
       : [],
     actionItems: Array.isArray(value.actionItems)
       ? value.actionItems
-          .filter((x): x is { owner?: string; task: string } => Boolean(x && typeof x.task === "string"))
+          .filter((x): x is { owner?: string; task: string } => Boolean(x && unmarked(x.task)))
           .map((x) => ({
             owner: typeof x.owner === "string" ? toTaiwanTraditional(x.owner) : undefined,
             task: toTaiwanTraditional(x.task),
@@ -212,7 +212,7 @@ function normalizePartial(value: Partial<PartialSummary>): PartialSummary {
       : [],
     topics: Array.isArray(value.topics)
       ? value.topics
-          .filter((x): x is { timestamp?: string; topic: string } => Boolean(x && typeof x.topic === "string"))
+          .filter((x): x is { timestamp?: string; topic: string } => Boolean(x && unmarked(x.topic)))
           .map((x) => ({ timestamp: typeof x.timestamp === "string" ? x.timestamp : undefined, topic: toTaiwanTraditional(x.topic) }))
       : [],
     tags: Array.isArray(value.tags)
@@ -222,7 +222,35 @@ function normalizePartial(value: Partial<PartialSummary>): PartialSummary {
 }
 
 export function summaryInputChunks(transcript: TranscriptResult): string[] {
-  return splitByApproxChars(transcriptLines(transcript), 5200);
+  const maxChars = 5200;
+  const chunks: string[] = [];
+  let chunk = "";
+  let hasSpeech = false;
+  function flush() {
+    if (hasSpeech) chunks.push(chunk);
+    chunk = "";
+    hasSpeech = false;
+  }
+
+  for (const { text, start, note } of summaryLines(transcript)) {
+    const prefix = note ? `${note} ` : start == null ? "" : `[${formatTimestamp(start)}] `;
+    const body = text.replace(/[\r\n]+/g, " ");
+    const size = maxChars - prefix.length;
+    let offset = 0;
+    do {
+      let end = Math.min(offset + size, body.length);
+      if (end < body.length && /[\uD800-\uDBFF]/.test(body[end - 1])) end--;
+      const part = body.slice(offset, end);
+      offset = end;
+      if (!note && !/[\p{L}\p{N}]/u.test(part)) continue;
+      const line = `${prefix}${part}`.trimEnd();
+      if (chunk.length + 1 + line.length > maxChars) flush();
+      chunk = chunk ? `${chunk}\n${line}` : line;
+      if (!note) hasSpeech = true;
+    } while (offset < body.length);
+  }
+  flush();
+  return chunks;
 }
 
 export function fallbackMeetingSummary(video: VideoRecord): MeetingSummary {
@@ -245,17 +273,21 @@ export async function summarizeTranscriptChunk(
   index: number,
   total: number,
 ): Promise<PartialSummary> {
+  const evidence = summaryEvidence(chunk);
+  if (!evidence) return normalizePartial({});
   const partial = await chatJson<PartialSummary>(
     env,
     [
       "你正在整理會議逐字稿。只輸出有效 JSON，不要 Markdown。",
       "請以繁體中文為主；原本就是英文的技術名詞、人名、產品名、程式名稱可保留英文，不要強制翻譯。",
       "不要把不確定的內容補猜成事實。保留技術名詞、人名與時間戳。",
+      "以 [?×次數] 開頭的行只標示轉錄缺口或重複樣本，整行都不是可靠發言。不要引用、列入決議或待辦，也不要跨缺口推測。",
+      "topics 請依逐字稿出現順序列出。",
       "只有逐字稿中明確表達為決定或待辦的內容，才能列入 decisions/actionItems；討論中的可能性、建議與探索不要升格成待辦。",
       "JSON keys 必須是 summary, decisions, actionItems, topics, tags。",
       "actionItems 元素格式 {owner?: string, task: string}；topics 元素格式 {timestamp?: string, topic: string}。",
     ].join("\n"),
-    `影片標題：${video.title}\n這是第 ${index + 1}/${total} 段逐字稿：\n\n${chunk}`,
+    `影片標題：${video.title}\n這是第 ${index + 1}/${total} 段逐字稿：\n\n${evidence}`,
     1400,
   );
   return normalizePartial(partial);
@@ -311,9 +343,11 @@ function uniqueTopics(
     if (seen.has(key)) continue;
     seen.add(key);
     result.push({ ...(timestamp ? { timestamp } : {}), topic });
-    if (result.length >= limit) break;
   }
-  return result;
+  if (result.length <= limit) return result;
+  // 各分段已按影片順序傳入；去重後等距取樣，固定保留首尾。
+  const stride = (result.length - 1) / (limit - 1);
+  return Array.from({ length: limit }, (_, i) => result[Math.round(i * stride)]);
 }
 
 export async function combineMeetingSummaries(
@@ -321,6 +355,7 @@ export async function combineMeetingSummaries(
   video: VideoRecord,
   partials: PartialSummary[],
 ): Promise<MeetingSummary> {
+  if (!partials.length) return fallbackMeetingSummary(video);
   const fallbackCategory = inferCategoryFromTitle(video.title);
   const partialSummaryText = partials
     .map((partial, index) => {

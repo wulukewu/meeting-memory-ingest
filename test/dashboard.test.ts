@@ -32,10 +32,19 @@ function manifest(status?: "processing" | "waiting" | "finalizing" | "completed"
 }
 
 describe("dashboard status mapping", () => {
-  it("marks a completed unlisted video as needing cleanup", () => {
-    const row = buildDashboardRow(video("unlisted"), manifest("completed"));
-    expect(row.group).toBe("action");
-    expect(row.actionHint).toContain("Private");
+  it.each(["private", "unlisted", "public"])("keeps a completed %s video in Library without cleanup", (privacy) => {
+    const current = manifest("completed");
+    const row = buildDashboardRow(video(privacy), current);
+    expect(row.group).toBe("library");
+    expect(row.actionHint).not.toContain("移出");
+    const html = renderDashboard({} as Env, [row], current);
+    expect(html).toContain('data-section="library" data-groups="library" hidden');
+    expect(html).toContain(`data-group="library" data-privacy="${privacy}"`);
+    expect(html).toContain('id="attention-title">No action needed');
+    expect(html).toContain('data-filter-target="library"><b>1</b>');
+    expect(html).toContain(`data-filter-target="private"><b>${privacy === "private" ? 1 : 0}</b>`);
+    expect(html).toContain('reference/test.md"');
+    expect(html).not.toContain("cleanup");
   });
 
   it("shows an untracked unlisted video as ready", () => {
@@ -47,6 +56,48 @@ describe("dashboard status mapping", () => {
   it("shows an untracked private video as not queued", () => {
     const row = buildDashboardRow(video("private"), manifest());
     expect(row.group).toBe("private");
+  });
+
+  it("excludes untracked public videos from the queue count and priority controls", () => {
+    const current = manifest();
+    const row = buildDashboardRow(video("public"), current);
+    const html = renderDashboard({} as Env, [row], current);
+    expect(row.group).toBe("untracked");
+    expect(html).toContain('data-filter-target="ready"><b>0</b>');
+    expect(html).not.toMatch(/<article\b[^>]*data-queueable="true"/);
+  });
+
+  it("pauses a private failure even when its original error was a YouTube block", () => {
+    const current = manifest("failed");
+    Object.assign(current.videos.O7TSkeebTNk, {
+      failedAt: "2026-09-15T06:11:00Z",
+      lastError: "youtube_bot_blocked: <blocked>",
+    });
+    const row = buildDashboardRow(video("private"), current);
+    expect(row.needsManualAction).toBe(true);
+    expect(row.actionHint).toContain("Unlisted");
+    expect(row.actionHint).not.toContain("自動");
+    const html = renderDashboard({} as Env, [row], current);
+    expect(html).toContain('id="attention-title">Retries paused: 1');
+    expect(html).toContain("youtube_bot_blocked: &lt;blocked&gt;");
+    expect(html).not.toContain('data-retry-video="');
+    expect(html).not.toContain('data-retry-at="');
+    const unlisted = renderDashboard({} as Env, [buildDashboardRow(video("unlisted"), current)], current);
+    expect(unlisted).toContain('data-retry-video="O7TSkeebTNk"');
+    expect(unlisted).toContain('data-retry-at="2026-09-15T06:41:00.000Z"');
+  });
+
+  it("shows the actual update separately from the next retry window", () => {
+    const current = manifest("waiting");
+    Object.assign(current.videos.O7TSkeebTNk, {
+      startedAt: "2026-09-15T01:00:00Z",
+      updatedAt: "2026-09-15T06:11:00Z",
+      retryAfterAt: "2026-09-15T08:30:00Z",
+    });
+    const html = renderDashboard({} as Env, [buildDashboardRow(video("unlisted"), current)], current);
+    expect(html).toMatch(/data-i18n="card.updated">Updated<\/span><strong>[^<]*14:11<\/strong>/);
+    expect(html).toContain('data-retry-at="2026-09-15T08:30:00Z"');
+    expect(html).toContain("Recent video statuses");
   });
 
   it("renders usable queue priority controls for pending unlisted videos", () => {
